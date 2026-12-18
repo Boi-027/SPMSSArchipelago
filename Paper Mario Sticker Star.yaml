@@ -1,0 +1,26 @@
+name: MarioPlayer
+description: Paper Mario Sticker Star - Maximum Checks (All 1,671 Locations Enabled)
+game: "Paper Mario: Sticker Star"
+
+"Paper Mario: Sticker Star":
+  # Goal options: defeat_bowser | royal_sticker_hunt | comet_piece_hunt | sticker_museum | all_bosses
+  goal: defeat_bowser
+  required_royal_stickers: 5
+  required_comet_pieces: 30
+
+  # Level unlock modes: world_keys | level_keys | open_worlds
+  level_unlock_mode: world_keys
+
+  # Sanity toggles (all ON = 1,671 total checks!)
+  toadsanity: true
+  doorsanity: true
+  puzzlesanity: true
+  museumsanity: true
+  blocksanity: true
+  stickersanity: true
+  coinsanity: true
+
+  # Extras
+  trap_percentage: 5
+  starting_coins: 150
+  death_link: false

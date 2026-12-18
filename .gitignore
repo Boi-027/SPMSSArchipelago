@@ -1,0 +1,44 @@
+# Never commit Nintendo ROMs, extracted assets, or recompiled game binaries
+*.3ds
+*.cia
+*.cci
+*.cxi
+*.nds
+*.nsp
+*.sav
+*.bin
+*.dll
+*.so
+*.dylib
+*.state
+
+# Local Zakuro / build artifacts & bundled binaries
+/zakuro.exe
+/Play Sticker Star.exe
+/Sticker Star Archipelago.exe
+/SPMSS.AP.Launcher.exe
+/sticker-star-pc-source/
+/dist/
+/build/
+/launcher_gui/
+
+# Legacy standalone files from earlier Sticker Star PC bundle
+/README.txt
+/LICENSE.txt
+/recomplauncher.json
+/install-mod.ps1
+/install-ttyd-pack.ps1
+/install-apworld.ps1
+/Make the phone file (Android).bat
+/Launch Sticker Star Archipelago.bat
+/Test Memory Bridge.bat
+/sticker_star_client.py
+
+# Python & OS caches
+__pycache__/
+*.py[cod]
+*.spec
+.DS_Store
+Thumbs.db
+archipelago.ini
+build.log
