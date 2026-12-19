@@ -735,8 +735,56 @@ impl ApManager {
         }
     }
 
-    /// Draws bottom-left colour-coded message feed, `T` chat box, and the Archipelago window!
-    pub fn draw_ui(&mut self, ctx: &egui::Context, in_game: bool, current_map: &str) {
+    /// Draws top-left clickable Archipelago HUD button, bottom-left colour-coded message feed, `T` chat box, and the Archipelago window!
+    pub fn draw_ui(&mut self, ctx: &egui::Context, in_game: bool, current_map: &str, left_offset: f32) {
+        // 0. Always-visible top-left Archipelago Multiworld pill button (right next to FPS, just like SM3DL!)
+        if in_game {
+            let (dot_col, pill_text) = match self.conn_state {
+                ConnState::Connected => {
+                    let (done, total) = self.summary_counts();
+                    (Color32::from_rgb(114, 190, 156), format!("Archipelago · {done}/{total}"))
+                }
+                ConnState::Connecting => (Color32::from_rgb(233, 196, 106), "Archipelago · Connecting…".to_owned()),
+                ConnState::Disconnected => (Color32::from_rgb(184, 200, 250), "Archipelago".to_owned()),
+            };
+            egui::Area::new(egui::Id::new("ap_top_button"))
+                .fixed_pos(egui::pos2(left_offset, 8.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let btn_bg = if self.window_open {
+                        Color32::from_rgba_unmultiplied(47, 60, 104, 235)
+                    } else {
+                        Color32::from_rgba_unmultiplied(24, 26, 33, 215)
+                    };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        "● ",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(13.0),
+                            color: dot_col,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &pill_text,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(13.0),
+                            color: Color32::from_rgb(241, 242, 244),
+                            ..Default::default()
+                        },
+                    );
+                    if ui
+                        .add(egui::Button::new(job).fill(btn_bg).corner_radius(6.0))
+                        .on_hover_text("Open Archipelago Multiworld connection, tracker & chat (or press T to chat)")
+                        .clicked()
+                    {
+                        self.window_open = !self.window_open;
+                    }
+                });
+        }
+
         // 1. Bottom-left live feed (recent lines in the last 9 seconds, or last 10 lines while chat is open)
         if in_game {
             let recent: Vec<(f32, &FeedLine)> = self
@@ -1591,7 +1639,7 @@ pub fn render_demo_pictures(backdrop: &std::path::Path, out_dir: &std::path::Pat
     mgr.chat_open = true;
     mgr.chat_input = "!hint Fan (Thing)".to_owned();
     crate::menus::picture_over((1280, 720), Some(backdrop), &out_dir.join("chat-feed.png"), |ctx| {
-        mgr.draw_ui(ctx, true, "hei_5_00");
+        mgr.draw_ui(ctx, true, "hei_5_00", 8.0);
     });
 
     // 2. Full Archipelago Multiworld window + live HUD feed
@@ -1599,6 +1647,6 @@ pub fn render_demo_pictures(backdrop: &std::path::Path, out_dir: &std::path::Pat
     mgr.chat_input.clear();
     mgr.window_open = true;
     crate::menus::picture_over((1280, 720), Some(backdrop), &out_dir.join("archipelago-menu.png"), |ctx| {
-        mgr.draw_ui(ctx, true, "hei_5_00");
+        mgr.draw_ui(ctx, true, "hei_5_00", 8.0);
     });
 }

@@ -158,13 +158,13 @@ def check_rom(path: str) -> str:
 
 
 def find_zakuro(cfg: Optional[dict] = None) -> str:
-    candidates = []
+    # Always prefer the bundled zakuro.exe first so updates to the Archipelago client take effect immediately!
+    candidates = [
+        resource_path("zakuro.exe"),
+    ]
     if cfg and cfg.get("home"):
         candidates.append(os.path.join(cfg["home"], "zakuro.exe"))
-    candidates.extend([
-        resource_path("zakuro.exe"),
-        os.path.join(EXE_DIR, "zakuro.exe"),
-    ])
+    candidates.append(os.path.join(EXE_DIR, "zakuro.exe"))
     for c in candidates:
         if c and os.path.isfile(c):
             return c
@@ -336,6 +336,8 @@ def setup(cfg: dict, log: Callable[[str], None], step: Callable[[str, float], No
         raise RuntimeError("zakuro.exe was not found in the installer bundle.")
     dst_zak = os.path.join(home, "zakuro.exe")
     if os.path.abspath(src_zak) != os.path.abspath(dst_zak):
+        if os.path.isfile(dst_zak):
+            os.chmod(dst_zak, 0o777)
         shutil.copy2(src_zak, dst_zak)
 
     for extra in ("LICENSE-zakuro.txt", "LICENSE.txt", "LICENSE"):
@@ -433,12 +435,32 @@ def game_dir(cfg: dict) -> str:
     return cfg["home"]
 
 
+def sync_bundled_zakuro(cfg: dict) -> str:
+    """Ensures cfg['home']/zakuro.exe matches the launcher's bundled Archipelago-enabled zakuro.exe."""
+    bundled = resource_path("zakuro.exe")
+    home = cfg.get("home", "")
+    if home and os.path.isfile(bundled):
+        os.makedirs(home, exist_ok=True)
+        dst = os.path.join(home, "zakuro.exe")
+        if os.path.abspath(bundled) != os.path.abspath(dst):
+            need_copy = not os.path.isfile(dst) or os.path.getsize(dst) != os.path.getsize(bundled) or sha256(dst) != sha256(bundled)
+            if need_copy:
+                try:
+                    if os.path.isfile(dst):
+                        os.chmod(dst, 0o777)
+                    shutil.copy2(bundled, dst)
+                except OSError:
+                    return bundled
+        return dst if os.path.isfile(dst) else bundled
+    return find_zakuro(cfg)
+
+
 def play(cfg: dict, server: str, slot: str, password: str) -> None:
     """Starts Zakuro with the player's ROM and connects the built-in in-game Archipelago client when slot is given.
     The password is passed in memory via environment variable only, never saved to disk."""
     apply_game_settings(cfg)
     install_apworld(cfg)
-    zak = find_zakuro(cfg)
+    zak = sync_bundled_zakuro(cfg)
     if not zak:
         raise OSError("zakuro.exe not found. Run Build first.")
 
