@@ -1,11 +1,13 @@
 """The launcher's window, matching the 3D Land Archipelago launcher style: a welcome page, a three-step setup (game file,
 options, build), then one page to connect and play directly inside the game. The work itself is in launcher.py."""
 import ctypes
+from ctypes import wintypes
 import math
 import os
 import queue
 import threading
 import tkinter as tk
+import traceback
 import webbrowser
 from tkinter import filedialog, messagebox
 
@@ -24,6 +26,23 @@ STYLES = {
     "chrome": ("#23252B", "#23252B", "#868DA3", "#C6C9D1"),
 }
 user32 = ctypes.windll.user32
+
+# Proper 64-bit pointer-safe Win32 signatures so HWND > 0x7FFFFFFF never overflows!
+_LONG_PTR = ctypes.c_ssize_t
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+_GetWindowLongPtrW = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+_GetWindowLongPtrW.restype = _LONG_PTR
+_SetWindowLongPtrW = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+_SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, _LONG_PTR]
+_SetWindowLongPtrW.restype = _LONG_PTR
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SendMessageW.restype = _LONG_PTR
+user32.ReleaseCapture.argtypes = []
+user32.ReleaseCapture.restype = wintypes.BOOL
 
 
 def icon() -> Image.Image:
@@ -115,17 +134,25 @@ class App(tk.Tk):
 
     def frameless(self):
         """No title bar, but still a window of its own in the taskbar, with Windows 11 round corners."""
-        self.overrideredirect(True)
-        self.update_idletasks()
-        user32.GetParent.restype = ctypes.c_void_p
-        user32.GetParent.argtypes = [ctypes.c_void_p]
-        self.hwnd = ctypes.c_void_p(user32.GetParent(self.winfo_id()))
-        user32.SetWindowLongW(self.hwnd, -20, (user32.GetWindowLongW(self.hwnd, -20) & ~0x80) | 0x40000)
-        user32.SetWindowLongW(self.hwnd, -16, user32.GetWindowLongW(self.hwnd, -16) | 0x000A0000)
+        self.hwnd = None
         try:
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(self.hwnd, 33, ctypes.byref(ctypes.c_int(2)), 4)
+            self.overrideredirect(True)
+            self.update_idletasks()
+            parent = user32.GetParent(self.winfo_id())
+            self.hwnd = wintypes.HWND(parent or self.winfo_id())
+            ex_style = _GetWindowLongPtrW(self.hwnd, -20)
+            _SetWindowLongPtrW(self.hwnd, -20, (ex_style & ~0x80) | 0x40000)
+            style = _GetWindowLongPtrW(self.hwnd, -16)
+            _SetWindowLongPtrW(self.hwnd, -16, style | 0x000A0000)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                self.hwnd, 33, ctypes.byref(ctypes.c_int(2)), ctypes.sizeof(ctypes.c_int)
+            )
         except Exception:
-            pass
+            # Fall back to normal OS title bar if custom Win32 framing fails on any Windows setup
+            try:
+                self.overrideredirect(False)
+            except Exception:
+                pass
 
     # ---------------------------------------------------------------- drawing
     def u(self, n):
@@ -158,7 +185,8 @@ class App(tk.Tk):
             justify=justify,
             tags=("page", *tags),
         )
-        return self.c.bbox(item)[3] / self.k
+        bb = self.c.bbox(item)
+        return (bb[3] / self.k) if bb else (y + size)
 
     def button(self, name, x, y, w, h, label, style, action, size=14, enabled=True, icon_font=False, weight="semi"):
         face, border, hover, ink = STYLES[style]
@@ -191,7 +219,8 @@ class App(tk.Tk):
             self.u(x), self.u(y), text=label, font=self.font(size, "semi"), fill=LINK, anchor=anchor, tags=("page", tag)
         )
         self.clickable(tag, action, lambda: self.c.itemconfig(item, fill="#FFFFFF"), lambda: self.c.itemconfig(item, fill=LINK))
-        return self.c.bbox(item)[2] / self.k
+        bb = self.c.bbox(item)
+        return (bb[2] / self.k) if bb else x
 
     def clickable(self, tag, action, enter=lambda: None, leave=lambda: None):
         self.c.tag_bind(tag, "<Button-1>", lambda _: self.after_idle(action))
@@ -259,21 +288,32 @@ class App(tk.Tk):
         self.c.tag_bind("drag", "<Button-1>", self.drag)
         # title bar
         self.c.create_image(self.u(29), self.u(23), image=self.photos["small"], anchor="nw", tags=("page", "drag"))
-        right = (
-            self.text(60, 25, "Sticker Star Archipelago", weight="bold", tags=("drag",))
-            and self.c.bbox(self.c.find_withtag("page")[-1])[2] / self.k
-        )
+        self.text(60, 25, "Sticker Star Archipelago", weight="bold", tags=("drag",))
+        title_bb = self.c.bbox(self.c.find_withtag("page")[-1])
+        right = (title_bb[2] / self.k) if title_bb else 255
         self.text(right + 8, 28, L.VERSION, 11, MUTED, tags=("drag",))
         if L.built(self.cfg) and not self.busy and self.page in ("ready", "rebuild"):
-            self.button("gear", 844, 20, 28, 28, "\uE713", "chrome", lambda: self.go("settings"), 13, icon_font=True)
-        self.button("min", 877, 20, 28, 28, "\uE921", "chrome", lambda: user32.ShowWindow(self.hwnd, 6), 10, icon_font=True)
-        self.button("close", 910, 20, 28, 28, "\uE8BB", "chrome", self.leave, 10, icon_font=True)
+            self.button("gear", 844, 20, 28, 28, "⚙", "chrome", lambda: self.go("settings"), 14)
+        self.button("min", 877, 20, 28, 28, "—", "chrome", self.minimize, 12)
+        self.button("close", 910, 20, 28, 28, "✕", "chrome", self.leave, 12)
         getattr(self, "page_" + self.page)()
 
+    def minimize(self):
+        try:
+            if getattr(self, "hwnd", None):
+                user32.ShowWindow(self.hwnd, 6)
+            else:
+                self.iconify()
+        except Exception:
+            pass
+
     def drag(self, event):
-        if event.y < self.u(66):
-            user32.ReleaseCapture()
-            user32.SendMessageW(self.hwnd, 0xA1, 2, 0)
+        if event.y < self.u(66) and getattr(self, "hwnd", None):
+            try:
+                user32.ReleaseCapture()
+                user32.SendMessageW(self.hwnd, 0xA1, 2, 0)
+            except Exception:
+                pass
 
     # ---------------------------------------------------------------- pages
     def page_welcome(self):
@@ -340,14 +380,12 @@ class App(tk.Tk):
         # Resolution selector
         self.box(W - M - 356, y + 11, 144, 34, FIELD, "#41444D", 7, ("res",))
         self.text(W - M - 345, y + 27.5, L.RESOLUTIONS.get(self.cfg["resolution"], "5x (1200p HD)"), 13, anchor="w", tags=("res",))
-        self.text(W - M - 231, y + 29, "\uE70D", 10, MUTED, anchor="w", tags=("res",))
-        self.c.itemconfig(self.c.find_withtag("res")[-1], font=("Segoe MDL2 Assets", -self.u(10)))
+        self.text(W - M - 231, y + 28, "▾", 12, MUTED, anchor="w", tags=("res",))
         self.clickable("res", self.choose_resolution)
         # Language selector
         self.box(W - M - 204, y + 11, 188, 34, FIELD, "#41444D", 7, ("lang",))
-        self.text(W - M - 193, y + 27.5, L.LANGUAGES[self.cfg["language"]], 13, anchor="w", tags=("lang",))
-        self.text(W - M - 37, y + 29, "\uE70D", 10, MUTED, anchor="w", tags=("lang",))
-        self.c.itemconfig(self.c.find_withtag("lang")[-1], font=("Segoe MDL2 Assets", -self.u(10)))
+        self.text(W - M - 193, y + 27.5, L.LANGUAGES.get(self.cfg["language"], "English"), 13, anchor="w", tags=("lang",))
+        self.text(W - M - 37, y + 28, "▾", 12, MUTED, anchor="w", tags=("lang",))
         self.clickable("lang", self.choose_language)
         y += 66
         rows = [
@@ -635,6 +673,18 @@ class App(tk.Tk):
                 return
             self.runner.stop()
         self.destroy()
+
+    def report_callback_exception(self, exc, val, tb):
+        details = "".join(traceback.format_exception(exc, val, tb))
+        L.write_crash_log(details)
+        try:
+            messagebox.showerror(
+                "Sticker Star Archipelago — Error",
+                f"An unexpected error occurred:\n\n{val}\n\nDetails were saved to:\n{L.crash_log_path()}",
+                parent=self,
+            )
+        except Exception:
+            pass
 
     def tick(self):
         while not self.events.empty():

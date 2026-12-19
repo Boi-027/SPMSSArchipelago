@@ -62,19 +62,35 @@ def default_archipelago() -> str:
     return ""
 
 
+def clean_env(base_env: Optional[dict] = None) -> dict:
+    """Strips PyInstaller's _MEIPASS / _PYI environment variables so child executables never load incompatible DLLs."""
+    src = base_env if base_env is not None else os.environ
+    if getattr(sys, "frozen", False):
+        return {k: v for k, v in src.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+    return dict(src)
+
+
 def find_local_rom() -> str:
     for root in (EXE_DIR, BASE):
-        if os.path.isdir(root):
-            for f in sorted(os.listdir(root)):
-                if f.lower().endswith((".3ds", ".cia", ".cci", ".cxi")):
-                    cand = os.path.join(root, f)
-                    if not check_rom(cand):
-                        return cand
+        try:
+            entries = sorted(os.listdir(root)) if os.path.isdir(root) else []
+        except OSError:
+            continue
+        for f in entries:
+            if f.lower().endswith((".3ds", ".cia", ".cci", ".cxi")):
+                cand = os.path.join(root, f)
+                if not check_rom(cand):
+                    return cand
     return ""
 
 
 def load_config() -> dict:
-    default_home = EXE_DIR if os.path.isfile(os.path.join(EXE_DIR, "zakuro.exe")) else (os.environ.get("SystemDrive", "C:") + "\\SPMSSAP")
+    has_local_zak = False
+    try:
+        has_local_zak = os.path.isfile(os.path.join(EXE_DIR, "zakuro.exe")) and os.access(EXE_DIR, os.W_OK)
+    except OSError:
+        pass
+    default_home = EXE_DIR if has_local_zak else (os.environ.get("SystemDrive", "C:") + "\\SPMSSAP")
     cfg = {
         "rom": find_local_rom(),
         "home": default_home,
@@ -89,15 +105,22 @@ def load_config() -> dict:
         cfg.update({k: v for k, v in saved.items() if k in cfg and isinstance(v, type(cfg[k]))})
     except (OSError, ValueError, AttributeError):
         pass
+    if cfg.get("language") not in LANGUAGES:
+        cfg["language"] = "english"
+    if cfg.get("resolution") not in RESOLUTIONS:
+        cfg["resolution"] = 5
     if not cfg["rom"]:
         cfg["rom"] = find_local_rom()
     return cfg
 
 
 def save_config(cfg: dict) -> None:
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "w", encoding="utf8") as f:
-        json.dump(cfg, f, indent=1)
+    try:
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w", encoding="utf8") as f:
+            json.dump(cfg, f, indent=1)
+    except OSError:
+        pass
 
 
 def sha256(path: str) -> str:
@@ -118,7 +141,7 @@ def check_rom(path: str) -> str:
         zak = find_zakuro()
         if zak:
             try:
-                out = subprocess.run([zak, "--title-id", path], capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW)
+                out = subprocess.run([zak, "--title-id", path], capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW, env=clean_env())
                 if out.returncode == 0:
                     tid = out.stdout.strip().upper()
                     if tid != TESTED_TITLE_ID:
@@ -198,10 +221,19 @@ def status(cfg: dict) -> Dict[str, Tuple[str, str]]:
     out["rom"] = ("ok", "European version (CTR-P-AG5P), decrypted. It stays where it is.") if not prob else ("bad", prob)
 
     home = cfg["home"]
-    if not home or not os.path.isabs(home):
+    if not home or not os.path.isabs(home) or home.startswith("\\\\"):
         out["home"] = ("bad", "Choose a folder on one of this PC's drives, such as C:\\SPMSSAP.")
     else:
-        out["home"] = ("ok", f"{SOURCE_NAME} & Archipelago client live here.")
+        norm_h = os.path.normcase(os.path.abspath(home))
+        prog_dirs = [
+            os.path.normcase(os.environ.get("ProgramFiles", r"C:\Program Files")),
+            os.path.normcase(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+            os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows")),
+        ]
+        if any(norm_h == pd or norm_h.startswith(pd + os.sep) for pd in prog_dirs if pd):
+            out["home"] = ("bad", "Choose a normal folder outside Program Files / Windows, such as C:\\SPMSSAP.")
+        else:
+            out["home"] = ("ok", f"{SOURCE_NAME} & Archipelago client live here.")
 
     out["build"] = ("ok", "Installed on this PC") if built(cfg) else ("todo", "Recompiled on this PC from your ROM (once).")
 
@@ -209,7 +241,10 @@ def status(cfg: dict) -> Dict[str, Tuple[str, str]]:
     apw = find_apworld()
     if ap and os.path.isdir(ap) and apw:
         dest = os.path.join(ap, "custom_worlds", "sticker_star.apworld")
-        same = os.path.isfile(dest) and sha256(dest) == sha256(apw)
+        try:
+            same = os.path.isfile(dest) and sha256(dest) == sha256(apw)
+        except OSError:
+            same = False
         out["world"] = ("ok", "sticker_star.apworld (1,671 checks) installed in Archipelago.") if same else ("todo", "Installs sticker_star.apworld into Archipelago's custom_worlds.")
     else:
         out["world"] = ("off", "Choose Archipelago's folder (C:\\ProgramData\\Archipelago) to install sticker_star.apworld.")
@@ -302,11 +337,14 @@ def install_apworld(cfg: dict) -> None:
             dst_yml = os.path.join(players, "Paper Mario Sticker Star.yaml")
             if not os.path.exists(dst_yml):
                 shutil.copy2(yml, dst_yml)
-    except PermissionError:
-        ps = f"New-Item -ItemType Directory -Force '{cworlds}' | Out-Null; Copy-Item -Force '{apw}' '{os.path.join(cworlds, 'sticker_star.apworld')}';"
-        if os.path.isfile(yml):
-            ps += f" New-Item -ItemType Directory -Force '{players}' | Out-Null; Copy-Item -Force '{yml}' '{os.path.join(players, 'Paper Mario Sticker Star.yaml')}';"
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", f'-NoProfile -WindowStyle Hidden -Command "{ps}"', None, 0)
+    except OSError:
+        try:
+            ps = f"New-Item -ItemType Directory -Force '{cworlds}' | Out-Null; Copy-Item -Force '{apw}' '{os.path.join(cworlds, 'sticker_star.apworld')}';"
+            if os.path.isfile(yml):
+                ps += f" New-Item -ItemType Directory -Force '{players}' | Out-Null; Copy-Item -Force '{yml}' '{os.path.join(players, 'Paper Mario Sticker Star.yaml')}';"
+            ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", f'-NoProfile -WindowStyle Hidden -Command "{ps}"', None, 0)
+        except Exception:
+            pass
 
 
 def copy_yaml(cfg: dict) -> str:
@@ -369,7 +407,7 @@ def setup(cfg: dict, log: Callable[[str], None], step: Callable[[str, float], No
     if not os.path.isfile(recompiled_dll_path()):
         log("Translating the game's ARM code for PC (takes 3–20 min once)")
         step("build", 0.05)
-        env = os.environ.copy()
+        env = clean_env()
         msys_bin = r"C:\msys64\ucrt64\bin"
         if os.path.isdir(msys_bin):
             env["PATH"] = msys_bin + ";" + env.get("PATH", "")
@@ -384,6 +422,16 @@ def setup(cfg: dict, log: Callable[[str], None], step: Callable[[str, float], No
                 lf.flush()
                 last_lines.append(t)
                 del last_lines[:-40]
+                if t.startswith("progress "):
+                    parts = t.split(" ", 2)
+                    try:
+                        frac = float(parts[1])
+                        if len(parts) > 2 and parts[2].strip():
+                            log(parts[2].strip())
+                        step("build", min(0.98, max(0.02, frac)))
+                        return
+                    except ValueError:
+                        pass
                 low = t.lower()
                 if m := re.search(r"(\d{1,3})\s*%", t):
                     step("build", min(0.96, 0.10 + 0.85 * int(m.group(1)) / 100.0))
@@ -427,8 +475,11 @@ def read_ini(cfg: dict) -> Dict[str, str]:
 
 
 def game_running() -> bool:
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq zakuro.exe", "/NH"], capture_output=True, text=True, creationflags=NO_WINDOW)
-    return "zakuro.exe" in (out.stdout or "").lower()
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq zakuro.exe", "/NH"], capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
+        return "zakuro.exe" in (out.stdout or "").lower()
+    except Exception:
+        return False
 
 
 def game_dir(cfg: dict) -> str:
@@ -464,9 +515,7 @@ def play(cfg: dict, server: str, slot: str, password: str) -> None:
     if not zak:
         raise OSError("zakuro.exe not found. Run Build first.")
 
-    env = dict(os.environ)
-    if getattr(sys, "frozen", False):
-        env = {k: v for k, v in env.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+    env = clean_env()
 
     if slot:
         os.makedirs(cfg["home"], exist_ok=True)
@@ -492,16 +541,45 @@ def newer_release() -> str:
         return ""
 
 
+def crash_log_path() -> str:
+    base = os.environ.get("APPDATA", os.path.expanduser("~"))
+    return os.path.join(base, "SPMSS AP Launcher", "crash.log")
+
+
+def write_crash_log(details: str) -> None:
+    for p in (crash_log_path(), os.path.join(EXE_DIR, "launcher-crash.log")):
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a", encoding="utf8") as f:
+                f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} (v{VERSION}) ===\n{details}\n")
+            return
+        except OSError:
+            continue
+
+
 if __name__ == "__main__":
-    if "--setup" in sys.argv:
-        setup(load_config(), lambda s: print(s, flush=True))
-        sys.exit(0)
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from ui import App
-    if "--preview-out" in sys.argv:
-        from ui import save_preview_screenshots
-        out_dir = sys.argv[sys.argv.index("--preview-out") + 1]
-        for p in save_preview_screenshots(out_dir):
-            print("Saved:", p)
-        sys.exit(0)
-    App().mainloop()
+    try:
+        if "--setup" in sys.argv:
+            setup(load_config(), lambda s: print(s, flush=True))
+            sys.exit(0)
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from ui import App
+        if "--preview-out" in sys.argv:
+            from ui import save_preview_screenshots
+            out_dir = sys.argv[sys.argv.index("--preview-out") + 1]
+            for p in save_preview_screenshots(out_dir):
+                print("Saved:", p)
+            sys.exit(0)
+        App().mainloop()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        details = traceback.format_exc()
+        write_crash_log(details)
+        msg = f"The launcher hit a startup error:\n\n{details[-700:]}\n\nSaved to: {crash_log_path()}"
+        try:
+            ctypes.windll.user32.MessageBoxW(None, msg, "Sticker Star Archipelago — Crash Report", 0x10)
+        except Exception:
+            pass
+        sys.exit(1)
