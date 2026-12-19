@@ -5,6 +5,8 @@
 **A multiworld randomizer for _Paper Mario: Sticker Star_, running natively on the
 [Sticker Star Remaster (Zakuro)](https://github.com/fearkov/zakuro) PC recompilation.**
 
+<img src="docs/images/launcher.png" alt="The launcher: Play on the left, server, slot name and password on the right" width="720">
+
 ![Archipelago 0.6.0+](https://img.shields.io/badge/Archipelago-0.6.0%2B-6d8be8)
 ![Sticker Star Remaster 1.1](https://img.shields.io/badge/Sticker%20Star%20Remaster-1.1-e4372b)
 ![Game version EUR](https://img.shields.io/badge/SPMSS-European-3f8f5f)
@@ -86,6 +88,8 @@ Checks completed while temporarily disconnected are saved locally per multiworld
 2. Press **Set up the game** and select your decrypted European ROM (`CTR-P-AG5P`).
 3. Pick your game language, internal 3D resolution (up to 5x / 1200p HD), game folder, and Archipelago folder (`C:\ProgramData\Archipelago`).
 4. Press **Build**. On the first build, Zakuro automatically downloads a portable compiler if needed and recompiles your 3DS ROM's ARM binary into native PC code (takes 3 to 20 minutes once).
+
+<img src="docs/images/launcher-build.png" alt="The launcher building the game" width="600">
 
 The launcher installs the Archipelago-enabled Zakuro PC Remaster into your game folder, puts `sticker_star.apworld` into Archipelago's `custom_worlds`, and places a template `Paper Mario Sticker Star.yaml` in your folder. Everything stays self-contained: delete the game folder to uninstall.
 
