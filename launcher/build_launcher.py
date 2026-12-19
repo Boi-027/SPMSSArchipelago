@@ -19,7 +19,7 @@ import PyInstaller.__main__
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(ROOT, "build", "launcher_build")
-DIST = os.path.join(ROOT, "dist")
+DIST = os.environ.get("SPMSS_DIST_DIR") or os.path.join(ROOT, "dist")
 os.makedirs(BUILD, exist_ok=True)
 os.makedirs(DIST, exist_ok=True)
 
