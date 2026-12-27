@@ -372,6 +372,10 @@ def test_memory_bridge_offline():
     assert (struct.unpack_from("<I", buf, OFF_ROYAL_MASK)[0] & (1 << 2)) != 0
     assert not b.get_flag(buf, GOAL_FLAGS["royal_3"])  # its boss wasn't beaten
 
+    # Each of the three save files is found, by its number in the header
+    for number, live in ((0, True), (1, True), (2, True), (3, False)):
+        assert b._is_live_save(bytes(buf[:8]) + bytes([number]) + bytes(buf[9:])) == live
+
     # Give 20 stickers (spanning across multiple pages without overlapping!)
     for _ in range(18):
         assert b.give_sticker(0x10)  # Jump (50x50)

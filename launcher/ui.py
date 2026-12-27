@@ -438,7 +438,7 @@ class App(tk.Tk):
         self.text(
             M + 43,
             y + 41,
-            "Recommended for multiworld seeds. Press F2 or Esc in-game anytime for Remaster & Archipelago menus.",
+            "Start a new game: it restarts once, then pick the file it names. Press F2 or Esc in-game for menus.",
             12.5,
             MUTED,
         )

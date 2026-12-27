@@ -19,7 +19,7 @@ use super::ap_data::{
     ApItem, ApItemKind, Trigger, AP_ITEMS, AP_LOCATIONS, ARRIVAL_FLAGS, FLAG_MUSEUM_ALL, FLAG_MUSEUM_BTL, FLAG_MUSEUM_THG,
     FLAG_PARADE_SEEN, HEARTS, KEY_STICKERS, MAP_EDGES, MAP_NODES, ROYAL_GFLAGS, SCRAP_ROOMS, THINGS_INFO,
 };
-use super::sticker_star::{base as find_save_base, ALBUM, SAVE_SIZE};
+use super::sticker_star::{base as find_save_base, code_recheck, ALBUM, SAVE_SIZE};
 
 const GAME_NAME: &str = "Paper Mario: Sticker Star";
 
@@ -250,6 +250,9 @@ pub struct ApManager {
 
     pub log_lines: VecDeque<FeedLine>,
     frame_counter: u64,
+    /// a save file is being played, not the title screen
+    in_save: bool,
+    stickers: Option<StickerTables>,
     auto_started: bool,
 }
 
@@ -309,6 +312,8 @@ impl Default for ApManager {
             items_waiting: 0,
             log_lines: VecDeque::new(),
             frame_counter: 0,
+            in_save: false,
+            stickers: None,
             auto_started: !auto_connect,
         };
         if auto_connect {
@@ -442,8 +447,23 @@ impl ApManager {
         (done, total)
     }
 
-    pub fn tick_game(&mut self, system: &mut System) {
+    fn connected_status(&self) -> String {
+        if !self.in_save {
+            return "Connected · Load a save file or start a new one".to_owned();
+        }
+        let (done, total) = self.summary_counts();
+        format!("Connected · {done}/{total} checks")
+    }
+
+    /// Every frame, on the title screen too; the save is only touched while a file is being played (`in_save`)
+    pub fn tick_game(&mut self, system: &mut System, in_save: bool) {
         self.frame_counter += 1;
+        if self.in_save != in_save {
+            self.in_save = in_save;
+            if self.conn_state == ConnState::Connected {
+                self.status_msg = self.connected_status();
+            }
+        }
         if !self.auto_started {
             self.auto_started = true;
             self.connect();
@@ -500,7 +520,7 @@ impl ApManager {
                     }
                     self.force_resync = true;
                     let (done, total) = self.summary_counts();
-                    self.status_msg = format!("Connected · {done}/{total} checks");
+                    self.status_msg = self.connected_status();
                     self.push_feed(FeedLine::plain(
                         format!("Connected to Archipelago! ({done}/{total} checks complete)"),
                         Color32::from_rgb(114, 190, 156),
@@ -521,9 +541,8 @@ impl ApManager {
                             self.checked_locations.insert(lid);
                         }
                     }
-                    let (done, total) = self.summary_counts();
                     if self.conn_state == ConnState::Connected {
-                        self.status_msg = format!("Connected · {done}/{total} checks");
+                        self.status_msg = self.connected_status();
                     }
                 }
                 WsIn::Feed(spans) => {
@@ -531,7 +550,7 @@ impl ApManager {
                 }
                 WsIn::DeathLink(src) => {
                     self.push_feed(FeedLine::plain(format!("DeathLink from {src}!"), Color32::from_rgb(240, 140, 130)));
-                    let base = find_save_base(system);
+                    let base = if in_save { find_save_base(system) } else { 0 };
                     if base != 0 {
                         let mut save = vec![0u8; SAVE_SIZE];
                         system.memory.read_bytes(base, &mut save);
@@ -548,8 +567,12 @@ impl ApManager {
             self.rx = None;
         }
 
+        if self.frame_counter % 15 == 0 && !self.seed_key.is_empty() {
+            self.show_check_stickers(system, in_save);
+        }
+
         // Poll game memory every 15 frames (~4x per second), also while disconnected from a seed
-        if self.frame_counter % 15 != 0 || self.seed_key.is_empty() {
+        if !in_save || self.frame_counter % 15 != 0 || self.seed_key.is_empty() {
             return;
         }
 
@@ -641,8 +664,7 @@ impl ApManager {
             }
             self.save_local_slot_state();
             if connected {
-                let (done, total) = self.summary_counts();
-                self.status_msg = format!("Connected · {done}/{total} checks");
+                self.status_msg = self.connected_status();
                 if let Some(tx) = &self.tx {
                     let _ = tx.send(WsOut::Checks(new_checks));
                 }
@@ -830,6 +852,9 @@ impl ApManager {
         // 0. Always-visible top-left Archipelago Multiworld pill button (right next to FPS, just like SM3DL!)
         if in_game {
             let (dot_col, pill_text) = match self.conn_state {
+                ConnState::Connected if !self.in_save => {
+                    (Color32::from_rgb(114, 190, 156), "Archipelago · Connected! Load a save file or start a new one".to_owned())
+                }
                 ConnState::Connected => {
                     let (done, total) = self.summary_counts();
                     (Color32::from_rgb(114, 190, 156), format!("Archipelago · {done}/{total}"))
@@ -1808,6 +1833,262 @@ pub fn render_demo_pictures(backdrop: &std::path::Path, out_dir: &std::path::Pat
     });
 }
 
+// =============================================================================
+// OVERWORLD STICKERS THAT ARE CHECKS
+// A check's sticker is switched, in the game's loaded tables, to SL_SH3, a test sticker nothing in the game uses:
+// it wears the Archipelago logo, always fits, and gives nothing.
+// =============================================================================
+
+/// where the 3DS keeps the loaded tables and pictures
+const LINEAR: std::ops::Range<u32> = 0x1400_0000..0x1C00_0000;
+/// the loaded kdm_dispos_data.bin is about 652 KB, looked for this far around one of its names
+const DISPOS_REACH: usize = 0xB_0000;
+const DISPOS_ITEM: usize = 40;
+const SPARE: &str = "SL_SH3";
+/// the picture it gets instead of its own, which the game doesn't have; nothing else in the game uses it
+const LOGO_PICTURE: &[u8] = b"sl_rock\0";
+/// the logo as the game packs a sticker's picture, exactly as long as the sl_rock it goes over
+const LOGO: &[u8] = include_bytes!("ap_logo.blz");
+/// where sl_rock is in each language's pictures
+const LOGO_AT: [(&str, u32); 5] = [("de", 2_352_920), ("en", 2_352_924), ("es", 2_352_924), ("fr", 2_352_916), ("it", 2_352_916)];
+/// a bit no item has set, in an item's flags (+0x40)
+const GIVES_NOTHING: u32 = 0x8000_0000;
+
+/// (where, the game's word, the cave it's sent to, the cave): is there room for an item (r1), and give it
+const ITEM_PATCHES: [(u32, u32, u32, [u32; 9]); 2] = [
+    (
+        0x0035_2A24,
+        0xE1A0_3002, // mov r3, r2
+        0x003D_6E00,
+        [
+            0xE591_C040, // ldr ip, [r1, #0x40]
+            0xE31C_0102, // tst ip, #0x80000000
+            0x13A0_0000, // movne r0, #0
+            0x1582_0000, // strne r0, [r2], page 0
+            0x13A0_0001, // movne r0, #1
+            0x112F_FF1E, // bxne lr
+            0xE1A0_3002, // mov r3, r2
+            branch(0x003D_6E1C, 0x0035_2A28),
+            0,
+        ],
+    ),
+    (
+        0x0035_2DDC,
+        0xE92D_41F0, // push {r4-r8, lr}
+        0x003D_6E40,
+        [
+            0xE591_C040, // ldr ip, [r1, #0x40]
+            0xE31C_0102, // tst ip, #0x80000000
+            0x13A0_0001, // movne r0, #1
+            0x112F_FF1E, // bxne lr
+            0xE92D_41F0, // push {r4-r8, lr}
+            branch(0x003D_6E54, 0x0035_2DE0),
+            0,
+            0,
+            0,
+        ],
+    ),
+];
+
+const fn branch(from: u32, to: u32) -> u32 {
+    0xEA00_0000 | ((to.wrapping_sub(from + 8) >> 2) & 0x00FF_FFFF)
+}
+
+/// where things are in the game's memory
+struct StickerTables {
+    spare_name: u32,
+    /// the spare's flags, and its picture's name
+    spare_flags: u32,
+    spare_picture: u32,
+    /// its size's number and entry, and the entry of the game's small stickers, the first of the sizes
+    spare_size: u32,
+    small: u32,
+    /// the label of a name that's empty, for "Jump sticker!" to say "sticker!"
+    no_name: u32,
+    /// where each check's sticker type is, the game's own type, the check
+    spots: Vec<(u32, u32, i64)>,
+}
+
+struct Loaded {
+    from: u32,
+    bytes: Vec<u8>,
+}
+
+impl Loaded {
+    fn word(&self, at: u32) -> u32 {
+        let at = at.wrapping_sub(self.from) as usize;
+        self.bytes.get(at..at.saturating_add(4)).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn text(&self, at: u32) -> Option<&str> {
+        let rest = self.bytes.get(at.wrapping_sub(self.from) as usize..)?;
+        let end = rest.iter().take(48).position(|&b| b == 0)?;
+        let text = std::str::from_utf8(&rest[..end]).ok()?;
+        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic())).then_some(text)
+    }
+
+    fn find(&self, what: &[u8]) -> Option<u32> {
+        self.bytes.windows(what.len()).position(|w| w == what).map(|at| self.from + at as u32)
+    }
+}
+
+/// "(room spot)" at the end of a peeled sticker's check, in lower case
+fn peel_spots() -> HashMap<(&'static str, &'static str), i64> {
+    AP_LOCATIONS
+        .iter()
+        .filter(|loc| loc.name.contains(" - Peel "))
+        .filter_map(|loc| Some((loc.name.strip_suffix(')')?.rsplit_once('(')?.1.split_once(' ')?, loc.id)))
+        .collect()
+}
+
+/// the check of a spot; a room w/ several versions (mac_1_f0 to f5, w5_mag_10_before and _after) is one in the checks
+fn spot_check(checks: &HashMap<(&'static str, &'static str), i64>, room: &str, spot: &str) -> Option<i64> {
+    let (room, spot) = (room.to_ascii_lowercase(), spot.to_ascii_lowercase());
+    let one = room.trim_end_matches("_before").trim_end_matches("_after");
+    let one = if one.starts_with("mac_1_f") { "mac_1_f" } else { one };
+    checks.get(&(room.as_str(), spot.as_str())).or_else(|| checks.get(&(one, spot.as_str()))).copied()
+}
+
+fn sticker_tables(loaded: &Loaded) -> Option<StickerTables> {
+    let spare_name = loaded.find(format!("\0{SPARE}\0").as_bytes())? + 1;
+    let spare_flags = loaded.bytes.chunks_exact(4).enumerate().find_map(|(i, word)| {
+        let at = loaded.from + i as u32 * 4;
+        (word == spare_name.to_le_bytes() && loaded.text(loaded.word(at + 0x28)) == Some("SEQ_MOBJ_SEAL_GET")).then_some(at + 0x40)
+    })?;
+    let spare_size = loaded.word(spare_flags - 0x40 + 0x18) + 0x10;
+    let small = (0..16).map(|i| loaded.word(spare_size + 4).wrapping_sub(i * 0x1C)).find(|&size| loaded.text(loaded.word(size)) == Some("SMALL"))?;
+    let no_name = loaded.find(b"\0SL_PAGE\0")? + 1;
+    // already the logo's when a save state was made with it
+    let spare_picture = loaded.find(b"\0sl_test_sh2\0")? + 13;
+
+    let checks = peel_spots();
+    let middle = (loaded.find(b"\0SLN_KINOPIO\0")? - loaded.from) as usize & !3;
+    let mut spots: Vec<(u32, u32, i64)> = Vec::new();
+    for header in (middle.saturating_sub(DISPOS_REACH)..middle + DISPOS_REACH).step_by(4).map(|at| loaded.from + at as u32) {
+        let (items, count) = (loaded.word(header + 4), loaded.word(header + 8));
+        if !(1..=64).contains(&count) || items % 4 != 0 || !LINEAR.contains(&items) {
+            continue;
+        }
+        let Some(room) = loaded.text(loaded.word(header)).filter(|room| room.contains('_')) else { continue };
+        for at in (0..count).map(|i| items + i * DISPOS_ITEM as u32) {
+            let kind = loaded.word(at + 4);
+            // the Secret Door sticker stays, the story uses it
+            if !loaded.text(kind).is_some_and(|kind| kind.starts_with("SL_") && kind != "SL_DOOR" && kind != SPARE) {
+                continue;
+            }
+            let Some(check) = loaded.text(loaded.word(at)).and_then(|spot| spot_check(&checks, room, spot)) else { continue };
+            if !spots.iter().any(|spot| spot.0 == at + 4) {
+                spots.push((at + 4, kind, check));
+            }
+        }
+    }
+    (!spots.is_empty()).then_some(StickerTables { spare_name, spare_flags, spare_picture, spare_size, small, no_name, spots })
+}
+
+/// puts the logo in the game's pictures, as patches the game is loaded with
+pub fn write_logo(mods: &std::path::Path) {
+    let dir = mods.join("romfs_ext").join("NWTexture");
+    let written = std::fs::create_dir_all(&dir).and_then(|()| {
+        LOGO_AT.iter().try_for_each(|(language, at)| {
+            let patch = [&b"PATCH"[..], &at.to_be_bytes()[1..], &(LOGO.len() as u16).to_be_bytes(), LOGO, b"EOF"].concat();
+            let file = dir.join(format!("EUR_{language}.bin.ips"));
+            // someone's own patch of these pictures stays
+            if file.exists() { Ok(()) } else { std::fs::write(file, patch) }
+        })
+    });
+    if let Err(error) = written {
+        log::warn!("archipelago: the checks' stickers won't have the logo: {error}");
+    }
+}
+
+fn mem_word(system: &mut System, at: u32) -> u32 {
+    let mut b = [0u8; 4];
+    system.memory.read_bytes(at, &mut b);
+    u32::from_le_bytes(b)
+}
+
+/// has the game make room for the spare sticker and give nothing for it; false when its code isn't the one known
+fn patch_item_code(system: &mut System) -> bool {
+    let mut new = false;
+    for (at, was, cave, code) in ITEM_PATCHES {
+        let now = mem_word(system, at);
+        if now == branch(at, cave) {
+            continue;
+        }
+        if now != was || !system.memory.is_executable(cave) || (0..code.len() as u32).any(|i| mem_word(system, cave + i * 4) != 0) {
+            return false;
+        }
+        for (i, &word) in code.iter().enumerate() {
+            system.memory.write32_privileged(cave + i as u32 * 4, word);
+        }
+        system.memory.write32_privileged(at, branch(at, cave));
+        new = true;
+    }
+    if new {
+        code_recheck(system, "the checks' stickers");
+    }
+    true
+}
+
+impl ApManager {
+    /// Switches the stickers of this slot's checks, a few times a second: a save state or a restart brings the game's back
+    fn show_check_stickers(&mut self, system: &mut System, in_save: bool) {
+        if self.stickers.is_none() {
+            // not loaded yet at the start, and a look takes a moment
+            if self.frame_counter % 120 != 0 {
+                return;
+            }
+            let ranges: Vec<(u32, u32)> =
+                system.memory.mappings().filter(|m| LINEAR.contains(&m.base)).map(|m| (m.base, m.size)).collect();
+            let Some(end) = ranges.iter().map(|(start, size)| start + size).max() else { return };
+            let mut loaded = Loaded { from: LINEAR.start, bytes: vec![0; (end - LINEAR.start) as usize] };
+            for (start, size) in ranges {
+                let at = (start - LINEAR.start) as usize;
+                system.memory.read_bytes(start, &mut loaded.bytes[at..at + size as usize]);
+            }
+            self.stickers = sticker_tables(&loaded);
+            if let Some(tables) = &self.stickers {
+                log::info!("archipelago: {} stickers in the world are checks", tables.spots.len());
+            }
+        }
+        let Some(tables) = &self.stickers else { return };
+        let known = tables.spots.iter().all(|&(at, kind, _)| {
+            let now = mem_word(system, at);
+            now == kind || now == tables.spare_name
+        });
+        if !known {
+            self.stickers = None;
+            return;
+        }
+        if !patch_item_code(system) {
+            return;
+        }
+        let flags = mem_word(system, tables.spare_flags);
+        if flags & GIVES_NOTHING == 0 {
+            system.memory.write_bytes(tables.spare_picture, LOGO_PICTURE);
+            // the test sticker is three times as wide
+            system.memory.write_bytes(tables.spare_size, &0u32.to_le_bytes());
+            system.memory.write_bytes(tables.spare_size + 4, &tables.small.to_le_bytes());
+            let label = tables.no_name.to_le_bytes();
+            system.memory.write_bytes(tables.spare_flags - 0x40 + 4, &[label, label].concat());
+            system.memory.write_bytes(tables.spare_flags, &(flags | GIVES_NOTHING).to_le_bytes());
+        }
+        // the intro teaches peeling w/ a real Jump
+        let in_intro = in_save && {
+            let base = find_save_base(system);
+            base != 0 && mem_word(system, base + OFF_GAME_FLAGS as u32 + 12) & 1 << 12 == 0
+        };
+        for &(at, kind, check) in &tables.spots {
+            // a sticker that grows back after its check is the game's again
+            let ours = !in_intro && self.missing_locations.contains(&check) && !self.checked_locations.contains(&check);
+            let want = if ours { tables.spare_name } else { kind };
+            if mem_word(system, at) != want {
+                system.memory.write_bytes(at, &want.to_le_bytes());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1822,6 +2103,23 @@ mod tests {
         assert_eq!(SaveLedger::read(&save, seed_tag("SEED_2")), None);
         // the same bytes as memory_bridge.py's, see test_client_items in tools/test_apworld.py
         assert_eq!(ledger.to_bytes(), [0xE8, 0x89, 0xB2, 0x1E, 44, 1, 2, 0, 1, 0, 2, 1, 1, 128]);
+    }
+
+    #[test]
+    fn peeled_stickers_are_known_by_room_and_spot() {
+        let checks = peel_spots();
+        for (room, spot) in [("mac_1_31", "SLN_04"), ("HEI_2_00", "SLN_01"), ("mac_1_f0", "SLN_F0_01"), ("w5_mag_10_after", "SLN_01")] {
+            assert!(spot_check(&checks, room, spot).is_some(), "{room} {spot}");
+        }
+        assert_eq!(spot_check(&checks, "tst_71", "item_01"), None);
+    }
+
+    #[test]
+    fn title_screen_asks_for_a_save_file() {
+        let mut ap = ApManager::default();
+        assert!(ap.connected_status().contains("Load a save file"));
+        ap.in_save = true;
+        assert_eq!(ap.connected_status(), "Connected · 0/0 checks");
     }
 
     #[test]

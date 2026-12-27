@@ -36,10 +36,42 @@ index 52d0e69..2b14e60 100644
  pub mod sticker_star;
  
 diff --git a/crates/zakuro/src/games/sticker_star.rs b/crates/zakuro/src/games/sticker_star.rs
-index 018755e..eb050e4 100644
+index 018755e..7159574 100644
 --- a/crates/zakuro/src/games/sticker_star.rs
 +++ b/crates/zakuro/src/games/sticker_star.rs
-@@ -142,6 +142,10 @@ pub fn area(system: &mut System) -> String {
+@@ -30,6 +30,13 @@ pub const SAVE_SIZE: usize = 9904;
+ 
+ /// the save data's first bytes, every save's: a version and "product" in UTF-16
+ const SAVE_HEADER: [u8; 16] = [0xF6, 0x04, 0x33, 0x01, 0x14, 0x07, 0, 0, 0, 0, 0, 0, 0x70, 0, 0x72, 0];
++/// where the header has the file's number, 0 to 2
++const FILE_NUMBER: usize = 8;
++
++fn is_header(head: &[u8]) -> bool {
++    head.len() == SAVE_HEADER.len() && head.iter().zip(SAVE_HEADER).enumerate().all(|(at, (&is, want))| is == want || (at == FILE_NUMBER && usize::from(is) < SAVE_SLOTS))
++}
++
+ /// where it's looked for
+ const SEARCH_FROM: u32 = 0x0820_0000;
+ const SEARCH_LEN: usize = 0x20_0000;
+@@ -60,7 +67,7 @@ pub fn base(system: &mut System) -> u32 {
+     if known != 0 {
+         let mut head = [0u8; 16];
+         system.memory.read_bytes(known, &mut head);
+-        still = head == SAVE_HEADER;
++        still = is_header(&head);
+         if still && !due {
+             return known;
+         }
+@@ -84,7 +91,7 @@ fn first_save(area: &[u8]) -> Option<usize> {
+         .enumerate()
+         .filter(|(_, word)| u32::from_le_bytes([word[0], word[1], word[2], word[3]]) == first)
+         .map(|(at, _)| at * 4)
+-        .find(|&at| area.get(at..at + SAVE_HEADER.len()) == Some(&SAVE_HEADER[..]))
++        .find(|&at| area.get(at..at + SAVE_HEADER.len()).is_some_and(is_header))
+ }
+ 
+ /// the most coins the game shows
+@@ -142,6 +149,10 @@ pub fn area(system: &mut System) -> String {
      text(system, AREA)
  }
  
@@ -50,17 +82,120 @@ index 018755e..eb050e4 100644
  fn in_game(system: &mut System) -> bool {
      let area = area(system);
      let max = word(system, MAX_HP);
-@@ -645,6 +649,8 @@ fn tick(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+@@ -440,7 +451,7 @@ const REMASTER: &[Choice] = &[
+     Choice {
+         key: "skip_intro",
+         label: "Skip the intro",
+-        note: "A NEW game: once you land in the wrecked town, the hide-and-seek is skipped. The game restarts; pick the file it names. You start in the fixed Decalburg with a set of starter stickers.",
++        note: "A NEW game: the opening and the hide-and-seek are skipped. The game restarts; pick the file it names. You start in the fixed Decalburg with a set of starter stickers.",
+         choices: &["Off", "On"],
+         default: 0,
+     },
+@@ -569,6 +580,11 @@ impl Clock {
+     }
+ }
+ 
++fn always(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
++    skip_intro(remaster, system, facts);
++    super::archipelago::global().lock().unwrap_or_else(std::sync::PoisonError::into_inner).tick_game(system, facts.in_game);
++}
++
+ fn tick(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+     // everyone starts at level 1 (the Progress tab showed 0 before the first level-up)
+     if remaster.stats.get("level", 0) == 0 {
+@@ -643,8 +659,6 @@ fn tick(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+     clock.lap("keep_hold");
+     keep_basics(remaster, system, facts);
      clock.lap("keep_basics");
-     skip_intro(remaster, system, facts);
-     clock.lap("skip_intro");
-+    super::archipelago::global().lock().unwrap_or_else(std::sync::PoisonError::into_inner).tick_game(system);
-+    clock.lap("archipelago");
+-    skip_intro(remaster, system, facts);
+-    clock.lap("skip_intro");
      clock.done(remaster.frame);
      let pending = remaster.stats.get("pending_win", 0);
      if pending != 0 && facts.battle_done {
+@@ -1184,33 +1198,37 @@ pub fn skipped_intro(mut save: Vec<u8>) -> Vec<u8> {
+     save
+ }
+ 
+-/// the first save slot that's never been used, pm4_0.bin to pm4_2.bin
+-fn free_slot(saves: &std::path::Path) -> Option<usize> {
+-    (0..SAVE_SLOTS).find(|n| std::fs::read(saves.join(format!("pm4_{n}.bin"))).map_or(true, |bytes| bytes.iter().all(|&b| b == 0)))
++/// a save slot that's never been used, pm4_0.bin to pm4_2.bin, the one the player picked if it can be
++fn free_slot(saves: &std::path::Path, picked: usize) -> Option<usize> {
++    (0..SAVE_SLOTS).map(|n| (picked + n) % SAVE_SLOTS).find(|n| std::fs::read(saves.join(format!("pm4_{n}.bin"))).map_or(true, |bytes| bytes.iter().all(|&b| b == 0)))
+ }
+ 
+ fn skip_intro(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+-    if !remaster.on("skip_intro") || !facts.in_game || remaster.scratch.contains_key("intro_seen") {
++    if !remaster.on("skip_intro") || remaster.scratch.get("intro") == Some(&2) {
+         return;
+     }
+-    if !facts.reads("STRM_BGM_MAP_TOWN1_DESTROYED") {
+-        return;
++    // the opening's first music: the new save is set up by then, and the title screen never plays it
++    if facts.reads("STRM_BGM_EVT_OPENING") {
++        remaster.scratch.insert("intro", 1);
+     }
+-    remaster.scratch.insert("intro_seen", 1);
+     let mut save = vec![0u8; SAVE_SIZE];
+-    if !read(system, 0, &mut save) {
++    if !remaster.scratch.contains_key("intro") || !read(system, 0, &mut save) {
+         return;
+     }
+     let never_saved = save[PLAY_TIME as usize..PLAY_TIME as usize + 4] == [0; 4];
+     let flags_clear = save[FLAGS as usize..FLAGS as usize + 8].iter().all(|&b| b == 0);
+-    if !never_saved || !flags_clear {
++    // base() can still be at the file select's copy for a second, which has no HP: wait for the new game's
++    let new_game = save[MAX_HP as usize..MAX_HP as usize + 4] == 20u32.to_le_bytes();
++    if !never_saved || !flags_clear || !new_game {
+         return;
+     }
++    remaster.scratch.insert("intro", 2);
+     let Some(saves) = remaster.save_dir() else { return };
+-    let Some(slot) = free_slot(&saves) else {
++    let Some(slot) = free_slot(&saves, usize::from(save[FILE_NUMBER])) else {
+         remaster.toast("Skip the intro: every save file is in use, so it plays as usual");
+         return;
+     };
++    save[FILE_NUMBER] = slot as u8;
+     let _ = remaster.back_up_saves();
+     let file = saves.join(format!("pm4_{slot}.bin"));
+     match std::fs::create_dir_all(&saves).and_then(|()| std::fs::write(&file, skipped_intro(save))) {
+@@ -1830,7 +1848,7 @@ fn run_follows_mash(remaster: &mut Remaster, system: &mut System) {
+ }
+ 
+ /// has the recompiled game look at its code again, so what Zakuro changed runs in the interpreter
+-fn code_recheck(system: &mut System, what: &str) {
++pub fn code_recheck(system: &mut System, what: &str) {
+     if let Some(library) = system.recompiled.as_mut() {
+         if library.checks_itself() {
+             let stale = library.check(&mut system.memory);
+@@ -3192,6 +3210,7 @@ pub static PROFILE: Profile = Profile {
+     place,
+     talking: Some(talking),
+     tick,
++    always,
+     input,
+     journal: JOURNAL,
+     packs: &[("mod_ttyd", "ttyd"), ("mod_music", "ttyd-music"), ("mod_boss", "boss-defense"), ("mod_dialogue", "skippable-dialogue"), ("mod_intro", "skip-intro")],
+@@ -3255,6 +3274,16 @@ fn hash_text(text: &str) -> i64 {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn every_save_file_is_found() {
++        for (number, found) in [(0, Some(4)), (1, Some(4)), (2, Some(4)), (3, None)] {
++            let mut area = [0u8; 32];
++            area[4..20].copy_from_slice(&SAVE_HEADER);
++            area[4 + FILE_NUMBER] = number;
++            assert_eq!(first_save(&area), found);
++        }
++    }
++
+     /// every option's on exactly one page of the menu, and every page's key is an option
+     #[test]
+     fn every_option_has_its_page() {
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index ea7e72b..7598379 100644
+index ea7e72b..c3f0461 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -279,6 +279,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
@@ -93,7 +228,19 @@ index ea7e72b..7598379 100644
          if let Some(game) = &mut app.game {
              if let Some(file) = app.options.state_save.clone() {
                  // written beside it first, so a state cut short never replaces a whole one
-@@ -2105,6 +2112,11 @@ impl App {
+@@ -1956,6 +1963,11 @@ impl App {
+             }
+             None => None,
+         };
++        if let (Some(data_dir), Ok(title)) = (&config.data_dir, zakuro_fs::Title::load(path)) {
++            if title.program_id() == games::sticker_star::PROGRAM_ID {
++                games::archipelago::write_logo(&zakuro_core::mods::dir(data_dir, title.program_id()));
++            }
++        }
+         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
+         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
+@@ -2105,6 +2117,11 @@ impl App {
                  return;
              }
          }
@@ -105,7 +252,7 @@ index ea7e72b..7598379 100644
          if pressed && !event.repeat && code == KeyCode::F2 && self.game.is_some() && !self.menus.over_game() && !self.settings.keys.binds(KeyCode::F2) {
              self.open_panel();
              return;
-@@ -2112,6 +2124,17 @@ impl App {
+@@ -2112,6 +2129,17 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -123,7 +270,7 @@ index ea7e72b..7598379 100644
                      self.menus.menu_open = !self.menus.menu_open;
                      self.keyboard.release();
                      return;
-@@ -3420,12 +3443,24 @@ impl App {
+@@ -3420,12 +3448,24 @@ impl App {
          let back_up = || Row::new("Back up saves now", None, "Copies the game's own save files into the backups folder.").does(Act::BackUp);
          match (tab, page) {
              (Tab::Remaster, None) => {
@@ -154,7 +301,7 @@ index ea7e72b..7598379 100644
                  rows.extend(profile.sections.iter().enumerate().map(|(index, section)| Row::opens(section.title, Page::Section(index), section.note)));
                  rows.push(Row::new("Game speed", Some(format!("{}x", self.speed)), "Everything runs faster, sound off while it does.").does(Act::GameSpeed));
                  rows.push(Row::new("Fast text", on(self.fast_text), "Presses A for you and runs at 4x while a speech box is up. Picks the first answer in questions.").does(Act::FastText));
-@@ -3500,7 +3535,12 @@ impl App {
+@@ -3500,7 +3540,12 @@ impl App {
              (Tab::Progress, None) => {
                  let (got, all) = remaster.tracker.count();
                  let (points, most) = remaster.tracker.points();
@@ -167,7 +314,7 @@ index ea7e72b..7598379 100644
                      Row::opens("What's left to find", Page::Left, "Every level's Comet Pieces and HP-Up Hearts, counted from your save. Spoilers!"),
                      Row::opens(format!("Achievements: {got} of {all}, {points}/{most} points"), Page::Achievements, "Also in RecompLauncher when it starts the game. None are earned while a cheat is on."),
                      Row::opens("Statistics", Page::Statistics, "Battles, blocks, coins, play time."),
-@@ -3701,6 +3741,10 @@ impl App {
+@@ -3701,6 +3746,10 @@ impl App {
                  remaster.next_style();
                  said = Some(format!("Style: {}", remaster.style()));
              }
@@ -178,7 +325,7 @@ index ea7e72b..7598379 100644
              Act::Option(index) | Act::Cheat(index) => {
                  let choice = &if matches!(act, Act::Option(_)) { profile.remaster } else { profile.cheats }[index];
                  choice.step(&mut remaster.options, step);
-@@ -4037,6 +4081,10 @@ impl App {
+@@ -4037,6 +4086,10 @@ impl App {
          let panel = self.panel_shown();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -189,7 +336,7 @@ index ea7e72b..7598379 100644
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
-@@ -4060,16 +4108,22 @@ impl App {
+@@ -4060,16 +4113,22 @@ impl App {
          let overlay = gui.frame(window, |ui| {
              match &game {
                  Some((name, fps, recompiled)) => {
@@ -328,6 +475,27 @@ index 59df7e9..5744a0d 100644
      /// a setting of the touch controls
      Touch(usize),
  }
+diff --git a/crates/zakuro/src/qol/remaster.rs b/crates/zakuro/src/qol/remaster.rs
+index 34cc5d7..d24a91b 100644
+--- a/crates/zakuro/src/qol/remaster.rs
++++ b/crates/zakuro/src/qol/remaster.rs
+@@ -38,6 +38,8 @@ pub struct Profile {
+     pub talking: Option<fn(&[u8]) -> bool>,
+     /// the game's own part of the frame: options and cheats doing what they say
+     pub tick: fn(&mut Remaster, &mut System, &Facts),
++    /// the part that runs on the title screen too, after tick
++    pub always: fn(&mut Remaster, &mut System, &Facts),
+     /// the player's buttons and touch, changed as the remaster needs before the game sees them
+     pub input: fn(&mut Remaster, &mut zakuro_core::services::hid::InputState),
+     /// the Journal tab: headings and hints, each a (title, short answer, longer note), a "" answer makes a heading
+@@ -478,6 +480,7 @@ impl Remaster {
+                 }
+             }
+         }
++        (self.profile.always)(self, system, &facts);
+         facts.stats = self.stats.all().clone();
+         // a file loaded from the title screen: what it already has isn't earned now, each check is seen false first
+         if facts.in_game && !self.was_in_game {
 diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
 index 44271be..db3df51 100644
 --- a/crates/zakuro/src/zig.rs

@@ -70,7 +70,7 @@ Checks completed after losing the connection are saved locally per multiworld se
 What you've been given is recorded inside the save file itself, so quitting without saving or starting a new file never loses received items: they're given again.
 
 ### Progression comes from the multiworld
-Boss Royal Stickers, Things, Scraps and HP-Up Hearts you pick up send their check, but the vanilla reward is taken back; only received ones count. The World Map only opens paths your unlock items allow, even if the story would open more. Coins and stickers found in levels stay yours.
+Boss Royal Stickers, Things, Scraps and HP-Up Hearts you pick up send their check, but the vanilla reward is taken back; only received ones count. The World Map only opens paths your unlock items allow, even if the story would open more. Coins, and stickers from blocks and battles, stay yours. Stickers around the world that are checks wear the Archipelago logo: peeling one sends its check, gives no sticker and needs no album space. Once sent, the spot has its normal sticker again if it grows back.
 
 ---
 
@@ -178,7 +178,7 @@ python launcher/build_launcher.py
 ```
 
 To compile `zakuro.exe` with the built-in Archipelago client from scratch:
-1. Clone [Zakuro `v0.2.33`](https://github.com/fearkov/zakuro) and apply the Sticker Star Remaster patch + `patch/zakuro-archipelago.patch`.
+1. Clone [Zakuro `v0.2.33`](https://github.com/fearkov/zakuro) and apply the Sticker Star Remaster patch + `patch/zakuro-archipelago.patch`, and copy `ap_data.rs`, `archipelago.rs` and `ap_logo.blz` from `patch` into `crates/zakuro/src/games` (or let `patch/build_zakuro.ps1` do all of it).
 2. Run `cargo build --release -p zakuro` and place `target/release/zakuro.exe` in the repository root before running `python launcher/build_launcher.py`.
 
 | Folder | What's in it |

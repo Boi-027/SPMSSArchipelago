@@ -22,7 +22,7 @@ import time
 import urllib.request
 from typing import Callable, Dict, Optional, Tuple
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 REPO = "https://github.com/Boi-027/SPMSSArchipelago"
 RELEASES_API = "https://api.github.com/repos/Boi-027/SPMSSArchipelago/releases"  # /latest leaves out pre-releases
 LAUNCHER_ASSET = "SPMSS.AP.Launcher.exe"

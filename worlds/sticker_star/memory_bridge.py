@@ -26,6 +26,12 @@ PAGE_READWRITE = 0x04
 SAVE_SIZE = 9904  # 0x26B0
 SAVE_HEADER = bytes([0xF6, 0x04, 0x33, 0x01, 0x14, 0x07, 0, 0, 0, 0, 0, 0, 0x70, 0, 0x72, 0])
 
+
+def is_save_header(head: bytes) -> bool:
+    """SAVE_HEADER, with any of the three files' numbers (0 to 2) in byte 8."""
+    return len(head) == 16 and head[8] < 3 and head[:8] + b"\0" + head[9:] == SAVE_HEADER
+
+
 OFF_PLAY_TIME = 0x1C       # u32 (0 during intro / title screen)
 OFF_AREA = 0x48            # char[16] ("MAC_1", "HEI_5", ...)
 OFF_MAP = 0x58             # char[16] ("mac_1_00", "wld", ...)
@@ -238,7 +244,7 @@ class ZakuroBridge:
         return bool(kernel32.WriteProcessMemory(self.handle, ctypes.c_void_p(addr), data, len(data), ctypes.byref(written)) and written.value == len(data))
 
     def _is_live_save(self, candidate: bytes) -> bool:
-        if len(candidate) < SAVE_SIZE or candidate[:16] != SAVE_HEADER:
+        if len(candidate) < SAVE_SIZE or not is_save_header(candidate[:16]):
             return False
         max_hp = struct.unpack_from("<I", candidate, OFF_MAX_HP)[0]
         hp = struct.unpack_from("<I", candidate, OFF_HP)[0]
@@ -264,7 +270,7 @@ class ZakuroBridge:
         self._scan_tick += 1
         if self.save_addr and self._scan_tick % 15 != 0:
             head = self.read_mem(self.save_addr, 16)
-            if head == SAVE_HEADER:
+            if head and is_save_header(head):
                 return self.save_addr
 
         # First try cached FCRAM region if we already found it
@@ -312,7 +318,7 @@ class ZakuroBridge:
             if buf:
                 pos = 0
                 while True:
-                    idx = buf.find(SAVE_HEADER, pos)
+                    idx = buf.find(SAVE_HEADER[:8], pos)
                     if idx < 0 or idx + SAVE_SIZE > len(buf):
                         break
                     if idx % 4 == 0 and self._is_live_save(buf[idx:idx + SAVE_SIZE]):

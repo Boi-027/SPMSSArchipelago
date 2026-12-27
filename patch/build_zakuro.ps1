@@ -18,6 +18,7 @@ git apply (Join-Path $Here "zakuro-archipelago.patch")
 Copy-Item -Force (Join-Path $Here "recomp3ds_compile.rs") (Join-Path $Work "vendor\3dsrecomp\src\compile.rs")
 Copy-Item -Force (Join-Path $Here "ap_data.rs") (Join-Path $Work "crates\zakuro\src\games\ap_data.rs")
 Copy-Item -Force (Join-Path $Here "archipelago.rs") (Join-Path $Work "crates\zakuro\src\games\archipelago.rs")
+Copy-Item -Force (Join-Path $Here "ap_logo.blz") (Join-Path $Work "crates\zakuro\src\games\ap_logo.blz")
 
 # Keep the builder's user folder out of the published exe (encoded form: the path may hold spaces)
 $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=.", "-Clink-arg=/PDBALTPATH:zakuro.pdb") -join [char]0x1f
