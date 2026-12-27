@@ -19,5 +19,7 @@ Copy-Item -Force (Join-Path $Here "recomp3ds_compile.rs") (Join-Path $Work "vend
 Copy-Item -Force (Join-Path $Here "ap_data.rs") (Join-Path $Work "crates\zakuro\src\games\ap_data.rs")
 Copy-Item -Force (Join-Path $Here "archipelago.rs") (Join-Path $Work "crates\zakuro\src\games\archipelago.rs")
 
+# Keep the builder's user folder out of the published exe (encoded form: the path may hold spaces)
+$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=.", "-Clink-arg=/PDBALTPATH:zakuro.pdb") -join [char]0x1f
 cargo build --release --bin zakuro
 Copy-Item -Force (Join-Path $Work "target\release\zakuro.exe") (Join-Path $Root "zakuro.exe")
