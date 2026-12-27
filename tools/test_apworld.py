@@ -4,7 +4,9 @@ Offline self-contained test suite for worlds/sticker_star:
 2. Simulates Archipelago's MultiWorld, Region graph, Location rules, Item pool balance, and sphere-by-sphere
    reachability solver across ALL 5 Goal options and ALL 3 LevelUnlockMode options (plus minimal-checks mode)!
 3. Tests ZakuroBridge's album/scrapbook/flag/thing read & write logic on an in-memory 9,904-byte SaveData buffer.
+4. Plays through the client's save updates (item rollback, bosses, vanilla rewards, offline checks) on such buffers.
 """
+import logging
 import random
 import struct
 import sys
@@ -199,15 +201,31 @@ lc_mod.components = components
 lc_mod.launch_subprocess = launch_subprocess
 sys.modules["worlds.LauncherComponents"] = lc_mod
 
+utils_mod = types.ModuleType("Utils")
+sys.modules["Utils"] = utils_mod
+cc_mod = types.ModuleType("CommonClient")
+class ClientCommandProcessor: pass
+class CommonContext:
+    def __init__(self, server_address=None, password=None): pass
+cc_mod.ClientCommandProcessor = ClientCommandProcessor
+cc_mod.CommonContext = CommonContext
+cc_mod.get_base_parser = cc_mod.server_loop = None
+cc_mod.gui_enabled = False
+cc_mod.logger = logging.getLogger("test")
+sys.modules["CommonClient"] = cc_mod
+
 # --- Import Sticker Star World! ---
 from worlds.sticker_star import StickerStarWorld
-from worlds.sticker_star.data import LOCATIONS, THINGS
+from worlds.sticker_star.client import StickerStarContext
+from worlds.sticker_star.data import GOAL_FLAGS, LOCATIONS, THINGS, WORLD_MAP_FLAGS
 from worlds.sticker_star.items import ITEM_ID_TO_NAME, ITEM_TABLE
 from worlds.sticker_star.memory_bridge import (
+    EMPTY_SLOT, SaveLedger, seed_tag,
     OFF_ALBUM, OFF_COINS, OFF_GAME_FLAGS, OFF_HP, OFF_MAX_HP, OFF_PAGES, OFF_ROYAL_MASK,
-    OFF_SCRAPBOOK, OFF_THINGS_COUNT, OFF_THINGS_MASK, SAVE_HEADER, SAVE_SIZE, ZakuroBridge,
+    OFF_SCRAPBOOK, OFF_THINGS_COUNT, OFF_THINGS_LIST, OFF_THINGS_MASK, SAVE_HEADER, SAVE_SIZE, ZakuroBridge,
 )
 from worlds.sticker_star.options import Goal, LevelUnlockMode, StickerStarOptions
+from worlds.sticker_star.worldmap import map_flags, open_nodes
 
 
 def make_options(**overrides) -> StickerStarOptions:
@@ -300,29 +318,48 @@ def test_world_scenario(label: str, **opt_overrides):
     print(f"  PASS [{label:38s}]: {len(all_locs):4d} checks, {len(s0_locs):3d} sphere-0 checks, {len(prog_items):3d} prog items, {spheres:2d} fill steps")
 
 
-def test_memory_bridge_offline():
-    """Tests ZakuroBridge's buffer writers/readers on a simulated 9,904-byte SaveData block."""
+def new_save() -> bytearray:
+    """A 9,904-byte SaveData block right after the intro."""
     buf = bytearray(SAVE_SIZE)
     buf[:16] = SAVE_HEADER
     buf[0x48:0x4E] = b"MAC_1\0"
-    buf[0x58:0x61] = b"mac_1_00\0"
+    set_map(buf, "mac_1_00")
     struct.pack_into("<III", buf, OFF_COINS, 50, 20, 20)
     struct.pack_into("<I", buf, OFF_PAGES, 2)
     buf[0x1B51] = 0x10  # post-intro flag
+    # As in a real save: empty slots are marked, and other data follows the Thing fields
+    for off in range(OFF_ALBUM, OFF_ALBUM + 17 * 0xA0, 0xA0):
+        for k in range(15):
+            buf[off + k * 10:off + k * 10 + 10] = EMPTY_SLOT
+    struct.pack_into("<64I", buf, 0xEF0, *[0xFF0000] * 64)
+    return buf
 
-    # Monkey-patch read_mem/write_mem onto a dummy bridge pointing at `buf`
-    b = ZakuroBridge()
+
+def set_map(buf: bytearray, name: str) -> None:
+    buf[0x58:0x68] = name.encode().ljust(16, b"\0")
+
+
+def set_flag(buf: bytearray, bit: int) -> None:
+    buf[OFF_GAME_FLAGS + (bit >> 3)] |= 1 << (bit & 7)
+
+
+def fake_memory(b: ZakuroBridge, buf: bytearray) -> None:
+    """Points a bridge at buf instead of the game."""
     b.save_addr = 0x10000000
-    def fake_read(addr, size):
-        off = addr - b.save_addr
-        return bytes(buf[off:off + size])
     def fake_write(addr, data):
         off = addr - b.save_addr
         buf[off:off + len(data)] = data
         return True
-    b.read_mem = fake_read
+    b.read_mem = lambda addr, size: bytes(buf[addr - b.save_addr:addr - b.save_addr + size])
     b.write_mem = fake_write
     b.locate_save = lambda: b.save_addr
+
+
+def test_memory_bridge_offline():
+    """Tests ZakuroBridge's buffer writers/readers on a simulated 9,904-byte SaveData block."""
+    buf = new_save()
+    b = ZakuroBridge()
+    fake_memory(b, buf)
 
     assert b._is_live_save(buf)
     assert b.is_in_gameplay(buf)
@@ -333,7 +370,7 @@ def test_memory_bridge_offline():
     assert b.add_album_page(2) and struct.unpack_from("<I", buf, OFF_PAGES)[0] == 4
     assert b.give_royal_sticker(3)
     assert (struct.unpack_from("<I", buf, OFF_ROYAL_MASK)[0] & (1 << 2)) != 0
-    assert b.get_flag(buf, 317)
+    assert not b.get_flag(buf, GOAL_FLAGS["royal_3"])  # its boss wasn't beaten
 
     # Give 20 stickers (spanning across multiple pages without overlapping!)
     for _ in range(18):
@@ -352,6 +389,181 @@ def test_memory_bridge_offline():
             assert b.give_scrap(idata.payload), f"Failed to place scrap {name} into Scrap Book!"
 
     print("  PASS [ZakuroBridge Memory Serialization     ]: Coins, HP, Pages, Royals, Stickers, 64-bit Things, and all 18 Scraps verified!")
+
+
+def make_client(buf: bytearray, *items: str, **slot_data) -> StickerStarContext:
+    ctx = StickerStarContext(None, None)
+    fake_memory(ctx.bridge, buf)
+    ctx.seed_key = "SEED_1"
+    ctx.seed_locations = {loc["id"] for loc in LOCATIONS}
+    ctx.checked_locations = set()
+    ctx.slot_data = {"starting_coins": 0, "required_royal_stickers": 5, **slot_data}
+    ctx.items_received = [types.SimpleNamespace(item=ITEM_TABLE[name].code) for name in items]
+    return ctx
+
+
+def poll(ctx: StickerStarContext, buf: bytearray) -> set:
+    names = {loc["id"]: loc["name"] for loc in LOCATIONS}
+    return {names[lid] for lid in ctx._update_save(bytes(buf))}
+
+
+def stickers(buf: bytearray, sid: int) -> int:
+    return sum(struct.unpack_from("<H", buf, OFF_ALBUM + p * 0xA0 + k * 10)[0] == sid for p in range(18) for k in range(15))
+
+
+def test_client_items():
+    """Items follow the save file, and the sticker queue loses nothing."""
+    # The built-in client's test in patch/archipelago.rs expects these same bytes
+    assert SaveLedger(seed_tag("SEED_1"), [300, 2, 1], 2, True, 0x8001).pack().hex() == "e889b21e2c010200010002010180"
+    buf = new_save()
+    ctx = make_client(buf, "HP-Up Heart", "50 Coins", "Sticker: Jump", "Album Page Upgrade", starting_coins=150)
+    fresh = bytes(buf)
+    poll(ctx, buf)
+    given = bytes(buf)
+    b = ctx.bridge
+    assert (b.get_coins(buf), b.get_hp(buf), buf[OFF_PAGES], stickers(buf, 0x10)) == (250, (25, 25), 3, 1)
+    poll(ctx, buf)
+    assert bytes(buf) == given, "Items were given twice!"
+    buf[:] = fresh  # quit without saving, or a new file
+    poll(ctx, buf)
+    assert bytes(buf) == given, "Items weren't given again to the older save!"
+    ctx.items_received = []  # connected, but the items aren't here yet
+    poll(ctx, buf)
+    assert bytes(buf) == given
+
+    # A Secret Door pack that only partly fits: the rest comes once there's room
+    buf = new_save()
+    ctx = make_client(buf, *["Sticker: Jump"] * 23)
+    poll(ctx, buf)
+    ctx.items_received += make_client(buf, "Secret Door Sticker Pack", "HP-Up Heart").items_received
+    poll(ctx, buf)
+    assert stickers(buf, 0x77) == 2 and ctx.bridge.get_hp(buf) == (25, 25)
+    assert ctx.items_waiting == 1
+    buf[OFF_ALBUM:OFF_ALBUM + 50] = bytes(50)  # five used
+    poll(ctx, buf)
+    assert stickers(buf, 0x77) == 3 and ctx.items_waiting == 0
+    print("  PASS [Client items                          ]: Rollback, new files, no doubles, and split Secret Door packs verified!")
+
+
+def test_items_complete_no_checks():
+    """Receiving every item there is must not send a check by itself."""
+    for mode in range(3):
+        buf = new_save()
+        buf[OFF_PAGES] = 8
+        ctx = make_client(buf, *ITEM_TABLE, level_unlock_mode=mode, required_royal_stickers=1)
+        sent = poll(ctx, buf)
+        assert buf[OFF_PAGES] == 8 and buf[0xEF0:0xFF0] == new_save()[0xEF0:0xFF0]
+        set_map(buf, "wld")
+        sent |= poll(ctx, buf)
+        assert not sent, f"Received items sent checks: {sent}"
+    print("  PASS [Client items and checks               ]: No received item completes a check!")
+
+
+def test_client_bosses():
+    """A received Royal Sticker isn't a beaten boss."""
+    buf = new_save()
+    ctx = make_client(buf, *[f"Royal Sticker {w}" for w in range(1, 6)], goal=4)
+    assert not poll(ctx, buf), "Received Royal Stickers sent boss checks!"
+    set_flag(buf, GOAL_FLAGS["parade_seen"])
+    assert not ctx._check_goal_completed(bytes(buf)), "All Bosses was complete after Bowser alone!"
+    for w in range(1, 6):
+        set_flag(buf, GOAL_FLAGS[f"royal_{w}"])
+    assert len(poll(ctx, buf)) == 5
+    assert ctx._check_goal_completed(bytes(buf))
+    print("  PASS [Client bosses                         ]: Boss checks and the All Bosses goal need the bosses beaten!")
+
+
+def test_client_vanilla_rewards():
+    """Vanilla pickups send their check without keeping their reward."""
+    b_scis = next(t for t in THINGS if t["english"] == "Scissors")
+    scis_loc = next(loc for loc in LOCATIONS if loc.get("thing_name") == "Scissors")
+    heart = next(loc for loc in LOCATIONS if loc["category"] == "heart")
+    scrap = ITEM_TABLE["W1-4 Green Pipe Scrap"].payload
+
+    def pick_up(buf, bridge):
+        set_map(buf, scis_loc["room"])
+        bridge.give_thing(b_scis["bit"], b_scis["real_id"], 0x10)
+        bridge.give_scrap(scrap)
+        bridge.set_royal_mask([1])
+        set_flag(buf, heart["trigger"][1][0])
+        bridge.add_max_hp(5)
+
+    def owned(buf, bridge):
+        return (bridge.get_thing_bit(buf, b_scis["bit"]), struct.unpack_from("<I", buf, OFF_THINGS_COUNT)[0],
+                struct.unpack_from("<H", buf, OFF_SCRAPBOOK)[0], buf[OFF_ROYAL_MASK], bridge.get_hp(buf)[1])
+
+    buf = new_save()
+    ctx = make_client(buf)
+    poll(ctx, buf)
+    pick_up(buf, ctx.bridge)
+    assert poll(ctx, buf) == {scis_loc["name"], heart["name"]}
+    set_map(buf, "wld")
+    poll(ctx, buf)
+    assert owned(buf, ctx.bridge) == (False, 0, 0, 0, 20)
+
+    # Received ones stay, and a received Thing's own pickup still counts
+    ctx = make_client(buf, "Thing: Scissors", "W1-4 Green Pipe Scrap", "Royal Sticker 1", "HP-Up Heart")
+    poll(ctx, buf)
+    assert owned(buf, ctx.bridge) == (True, 1, scrap, 1, 25)
+    set_map(buf, scis_loc["room"])
+    assert not poll(ctx, buf) and not ctx.bridge.get_thing_bit(buf, b_scis["bit"])
+    set_map(buf, "wld")
+    assert not poll(ctx, buf) and ctx.bridge.get_thing_bit(buf, b_scis["bit"])
+    set_map(buf, scis_loc["room"])
+    poll(ctx, buf)
+    ctx.bridge.set_thing_bit(b_scis["bit"], True)
+    assert poll(ctx, buf) == {scis_loc["name"]}
+    assert owned(buf, ctx.bridge)[0]
+    print("  PASS [Client vanilla rewards                ]: Things, Scraps, Hearts and Royal Stickers come from the multiworld only!")
+
+
+def test_client_offline():
+    """Checks made while disconnected are noted, Things wait for the items to be known."""
+    buf = new_save()
+    ctx = make_client(buf)
+    block = next(loc for loc in LOCATIONS if loc["trigger"][0] == "aflag")
+    set_map(buf, block["room"])
+    bit = block["trigger"][2][0] - 10000
+    buf[0x1E04 + (bit >> 3)] |= 1 << (bit & 7)
+    ctx.bridge.set_thing_bit(0, True)
+    assert block["id"] in ctx._scan_checks(bytes(buf), None) and block["id"] in ctx.locally_checked_ids
+    assert ctx.bridge.get_thing_bit(buf, 0)
+    print("  PASS [Client offline checks                 ]: Level checks are noted without the server!")
+
+
+def test_world_map():
+    """Exactly the paths between unlocked levels are open, and no level is marked cleared."""
+    wm = WORLD_MAP_FLAGS
+    buf = new_save()
+    set_flag(buf, wm["gf_wm_x00_b01"])  # opened by the story
+    set_flag(buf, wm["gf_wm_a06"])
+    ctx = make_client(buf, "World 3 Unlock", level_unlock_mode=0)
+    poll(ctx, buf)
+    flag = lambda name: ctx.bridge.get_flag(buf, wm[name])
+    assert flag("gf_wm_x00_a01") and flag("gf_wm_x00_c01") and flag("gf_wm_a06")
+    assert not flag("gf_wm_x00_b01") and not flag("gf_wm_x00_x01")
+
+    cleared = {bit for name, bit in wm.items() if name.count("_") == 2} - {wm["gf_wm_d01"], wm["gf_wm_e01"]}
+    every_key = {name for name in ITEM_TABLE if name.startswith(("Level Unlock", "World ", "Surfshine"))}
+    for mode in range(3):
+        on, off = map_flags(open_nodes(mode, every_key, 5, 5))
+        assert not off and not on & cleared, f"Mode {mode} marks levels cleared!"
+        on, _ = map_flags(open_nodes(mode, every_key, 4, 5))
+        assert wm["gf_wm_x02_f01"] not in on, f"Mode {mode} opens World 6 without the Royal Stickers!"
+
+    # The logic only asks for a level once the map can be walked to it
+    mw = MultiWorld()
+    w = StickerStarWorld(mw, 1)
+    w.options = make_options(level_unlock_mode=LevelUnlockMode.option_level_keys)
+    w.create_regions()
+    state = CollectionState(mw)
+    state.collect(w.create_item("Level Unlock: W2-2 Yoshi Sphinx"))
+    assert not state.can_reach_region("W2-2 Yoshi Sphinx", 1)
+    state = CollectionState(mw)
+    for name in ("Level Unlock: W2-1 Drybake Desert", "Level Unlock: W2-2 Yoshi Sphinx"):
+        state.collect(w.create_item(name))
+    assert state.can_reach_region("W2-2 Yoshi Sphinx", 1)
+    print("  PASS [World Map                             ]: Locks hold in every mode, and Level Keys logic follows the paths!")
 
 
 if __name__ == "__main__":
@@ -383,4 +595,11 @@ if __name__ == "__main__":
 
     print("=== Testing ZakuroBridge Memory Read/Write ===")
     test_memory_bridge_offline()
+    print("=== Testing Client Save Updates ===")
+    test_client_items()
+    test_items_complete_no_checks()
+    test_client_bosses()
+    test_client_vanilla_rewards()
+    test_client_offline()
+    test_world_map()
     print("\nALL TESTS PASSED!")

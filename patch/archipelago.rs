@@ -16,8 +16,8 @@ use tungstenite::Message;
 use zakuro_core::System;
 
 use super::ap_data::{
-    ApItem, ApItemKind, Trigger, AP_ITEMS, AP_LOCATIONS, FLAG_MUSEUM_ALL, FLAG_MUSEUM_BTL, FLAG_MUSEUM_THG,
-    FLAG_PARADE_SEEN, FLAG_W1_START, FLAG_W6_START, LEVEL_UNLOCK_FLAGS, ROYAL_GFLAGS, THINGS_INFO, WORLD_UNLOCK_FLAGS,
+    ApItem, ApItemKind, Trigger, AP_ITEMS, AP_LOCATIONS, ARRIVAL_FLAGS, FLAG_MUSEUM_ALL, FLAG_MUSEUM_BTL, FLAG_MUSEUM_THG,
+    FLAG_PARADE_SEEN, HEARTS, KEY_STICKERS, MAP_EDGES, MAP_NODES, ROYAL_GFLAGS, SCRAP_ROOMS, THINGS_INFO,
 };
 use super::sticker_star::{base as find_save_base, ALBUM, SAVE_SIZE};
 
@@ -33,13 +33,19 @@ const OFF_MAX_HP: usize = 0x150;
 const OFF_ROYAL_MASK: usize = 0x180;
 const OFF_SCRAPBOOK: usize = 0x6E0;
 const OFF_PAGES: usize = 0xD24;
-const OFF_THINGS_LIST: usize = 0xE98;
-const OFF_THINGS_COUNT: usize = 0xF98;
-const OFF_THINGS_MASK: usize = 0xFA0;
+const OFF_THINGS_LIST: usize = 0xD58;
+const OFF_THINGS_COUNT: usize = 0xE58;
+const OFF_THINGS_MASK: usize = 0xE60;
 const OFF_GS_BYTES: usize = 0x1A04;
 const OFF_GAME_FLAGS: usize = 0x1B44;
 const OFF_AREA_FLAGS: usize = 0x1E04;
 
+/// SaveLedger's place, in global flags 2272..2383: the game names none of 1446..2559
+const OFF_LEDGER: usize = 0x1C60;
+const LEDGER_SIZE: usize = 14;
+
+/// the Scrap Book comes right after
+const MAX_PAGES: u32 = 8;
 const PAGE_STRIDE: usize = 0xA0;
 const SLOTS_PER_PAGE: usize = 15;
 const SLOT_GONE: u16 = 0x3FFF;
@@ -136,12 +142,69 @@ pub enum ConnState {
     Connected,
 }
 
+/// What this seed's checks came to, kept between sessions. What the save was given is in the save (SaveLedger).
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct LocalSlotState {
-    applied_item_index: usize,
-    starting_coins_granted: bool,
-    pending_consumables: Vec<i64>,
     locally_checked: Vec<i64>,
+    goal_reached: bool,
+}
+
+/// What this save file has been given. It lives in the save itself, so quitting without saving, or starting another
+/// file, rolls it back together with the items. Same layout as SaveLedger in worlds/sticker_star/memory_bridge.py.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SaveLedger {
+    /// the seed & slot it's for, never 0
+    tag: u32,
+    /// how far into the received items each lane is (see item_lane); the sticker lanes wait for album space
+    /// without holding up lane 0
+    cursors: [u16; 3],
+    /// stickers already placed from the Secret Door pack lane 1 is at
+    pack_placed: u8,
+    coins_granted: bool,
+    /// bit per HEARTS entry whose vanilla +5 HP was taken back
+    hearts_taken: u16,
+}
+
+impl SaveLedger {
+    /// the save's ledger, none when it was never used w/ this seed
+    fn read(save: &[u8], tag: u32) -> Option<Self> {
+        let at = |i: usize| u16::from_le_bytes([save[OFF_LEDGER + i], save[OFF_LEDGER + i + 1]]);
+        (read_u32(save, OFF_LEDGER) == tag).then(|| Self {
+            tag,
+            cursors: [at(4), at(6), at(8)],
+            pack_placed: save[OFF_LEDGER + 10],
+            coins_granted: save[OFF_LEDGER + 11] != 0,
+            hearts_taken: at(12),
+        })
+    }
+
+    fn to_bytes(self) -> [u8; LEDGER_SIZE] {
+        let mut raw = [0u8; LEDGER_SIZE];
+        raw[0..4].copy_from_slice(&self.tag.to_le_bytes());
+        for (i, cursor) in self.cursors.iter().enumerate() {
+            raw[4 + i * 2..6 + i * 2].copy_from_slice(&cursor.to_le_bytes());
+        }
+        raw[10] = self.pack_placed;
+        raw[11] = u8::from(self.coins_granted);
+        raw[12..14].copy_from_slice(&self.hearts_taken.to_le_bytes());
+        raw
+    }
+}
+
+/// FNV-1a of the seed & slot, never 0 (a save with no ledger)
+fn seed_tag(seed_key: &str) -> u32 {
+    seed_key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)).max(1)
+}
+
+/// Which SaveLedger cursor an item goes by: 0 needs no album space, 1 key stickers, 2 other stickers
+fn item_lane(it: &ApItem) -> usize {
+    match it.kind {
+        ApItemKind::DoorPack => 1,
+        ApItemKind::Sticker if KEY_STICKERS.contains(&(it.payload as u16)) => 1,
+        ApItemKind::Sticker => 2,
+        _ => 0,
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -160,6 +223,8 @@ pub struct ApManager {
     pub chat_input: String,
     pub conn_state: ConnState,
     pub status_msg: String,
+    /// the server & slot of seed_key, which stays after a disconnect so checks are still noted
+    session: (String, String),
 
     tx: Option<Sender<WsOut>>,
     rx: Option<Receiver<WsIn>>,
@@ -177,7 +242,11 @@ pub struct ApManager {
     goal_sent: bool,
     last_hp: u32,
     death_sent_for_zero: bool,
-    cleared_thing_room_bits: BTreeSet<u8>,
+    /// the received Things taken away while in their room, so the vanilla pickup shows
+    things_lent: BTreeSet<u8>,
+    /// how many received items need no album space and are in the save, as last seen
+    items_in_save: usize,
+    items_waiting: usize,
 
     pub log_lines: VecDeque<FeedLine>,
     frame_counter: u64,
@@ -220,6 +289,7 @@ impl Default for ApManager {
             chat_input: String::new(),
             conn_state: ConnState::Disconnected,
             status_msg: "Not connected".to_owned(),
+            session: Default::default(),
             tx: None,
             rx: None,
             my_slot: 0,
@@ -234,7 +304,9 @@ impl Default for ApManager {
             goal_sent: false,
             last_hp: 20,
             death_sent_for_zero: false,
-            cleared_thing_room_bits: BTreeSet::new(),
+            things_lent: BTreeSet::new(),
+            items_in_save: 0,
+            items_waiting: 0,
             log_lines: VecDeque::new(),
             frame_counter: 0,
             auto_started: !auto_connect,
@@ -294,6 +366,10 @@ impl ApManager {
             return;
         }
         save_prefs(&srv, &slot);
+        if self.session != (srv.clone(), slot.clone()) {
+            self.session = (srv.clone(), slot.clone());
+            self.seed_key.clear();
+        }
         self.conn_state = ConnState::Connecting;
         self.status_msg = format!("Connecting to {srv} as {slot}…");
         self.push_feed(FeedLine::plain(format!("Connecting to {srv} as {slot}…"), Color32::from_rgb(184, 200, 250)));
@@ -395,12 +471,16 @@ impl ApManager {
                 WsIn::Connected { slot, seed_key, slot_data, checked, missing, players } => {
                     self.conn_state = ConnState::Connected;
                     self.my_slot = slot;
+                    if self.seed_key != seed_key {
+                        self.items_received.clear();
+                        self.things_lent.clear();
+                    }
                     self.seed_key = seed_key;
+                    self.goal_sent = false;
                     self.slot_data = slot_data;
                     self.players = players;
                     self.checked_locations = checked.into_iter().collect();
                     self.missing_locations = missing.into_iter().collect();
-                    self.items_received.clear();
                     self.load_local_slot_state();
                     for &lid in &self.local.locally_checked {
                         if self.missing_locations.remove(&lid) {
@@ -468,8 +548,8 @@ impl ApManager {
             self.rx = None;
         }
 
-        // Poll game memory every 15 frames (~4x per second)
-        if self.frame_counter % 15 != 0 || self.conn_state != ConnState::Connected {
+        // Poll game memory every 15 frames (~4x per second), also while disconnected from a seed
+        if self.frame_counter % 15 != 0 || self.seed_key.is_empty() {
             return;
         }
 
@@ -483,68 +563,74 @@ impl ApManager {
             return;
         }
 
-        // 2. Grant starting coins once
-        if !self.local.starting_coins_granted {
+        // 2. What this save has been given so far
+        let tag = seed_tag(&self.seed_key);
+        let stored = SaveLedger::read(&save, tag);
+        let mut ledger = stored.unwrap_or_else(|| SaveLedger {
+            tag,
+            // hearts from before this seed stay
+            hearts_taken: (0..HEARTS.len()).filter(|&i| heart_got(&save, i)).fold(0, |bits, i| bits | 1 << i),
+            ..Default::default()
+        });
+        if ledger.cursors.iter().any(|&at| usize::from(at) > self.items_received.len()) {
+            return; // the server hasn't sent the items yet
+        }
+        if !ledger.coins_granted {
             let sc = self.slot_data.get("starting_coins").copied().unwrap_or(0) as i32;
-            if sc > 0 {
-                add_coins(system, base, &mut save, sc);
-            }
-            self.local.starting_coins_granted = true;
-            self.save_local_slot_state();
+            add_coins(system, base, &mut save, sc);
+            ledger.coins_granted = true;
         }
 
-        // 3. Resync permanent unlocks on load / connect
+        // 3. Resync permanent unlocks on connect
         if self.force_resync {
-            let upto = self.local.applied_item_index.min(self.items_received.len());
-            let codes: Vec<i64> = self.items_received[..upto].iter().map(|ni| ni.item).collect();
-            for code in codes {
-                apply_item(system, base, &mut save, code, true);
+            self.things_lent.clear();
+            for i in 0..usize::from(ledger.cursors[0]) {
+                apply_item(system, base, &mut save, self.items_received[i].item, &mut ledger, true);
             }
-            self.apply_world_map_unlocks(system, base, &mut save);
             self.force_resync = false;
         }
 
-        // 4. Retry queued consumables when album has room
-        if !self.local.pending_consumables.is_empty() {
-            let pending = std::mem::take(&mut self.local.pending_consumables);
-            let mut still = Vec::new();
-            for code in pending {
-                if !apply_item(system, base, &mut save, code, false) {
-                    still.push(code);
+        // 4. Scan all 1,671 check locations, before new items: a Thing just picked up isn't taken for one just received
+        let granted = self.granted(&ledger);
+        let new_checks = self.scan_locations(system, base, &mut save, &granted);
+        self.take_back_vanilla_rewards(system, base, &mut save, &mut ledger, &granted);
+
+        // 5. Apply newly received items, and the stickers there's album space for now
+        for lane in 0..ledger.cursors.len() {
+            while let Some(ni) = self.items_received.get(usize::from(ledger.cursors[lane])) {
+                let code = ni.item;
+                if item_by_code(code).is_some_and(|it| item_lane(it) == lane)
+                    && !apply_item(system, base, &mut save, code, &mut ledger, false)
+                {
+                    break;
                 }
+                ledger.cursors[lane] += 1;
             }
-            let changed = still.len();
-            self.local.pending_consumables = still;
-            if changed == 0 {
-                self.save_local_slot_state();
-            }
+        }
+        let waiting = (1..ledger.cursors.len())
+            .map(|lane| {
+                let left = &self.items_received[usize::from(ledger.cursors[lane])..];
+                left.iter().filter(|ni| item_by_code(ni.item).is_some_and(|it| item_lane(it) == lane)).count()
+            })
+            .sum();
+        if waiting > self.items_waiting {
+            self.push_feed(FeedLine::plain(
+                format!("Album full! {waiting} sticker item(s) wait until space opens."),
+                Color32::from_rgb(233, 196, 106),
+            ));
+        }
+        self.items_waiting = waiting;
+        self.items_in_save = usize::from(ledger.cursors[0]);
+
+        self.apply_world_map_unlocks(system, base, &mut save);
+        if stored != Some(ledger) {
+            let raw = ledger.to_bytes();
+            save[OFF_LEDGER..OFF_LEDGER + LEDGER_SIZE].copy_from_slice(&raw);
+            system.memory.write_bytes(base + OFF_LEDGER as u32, &raw);
         }
 
-        // 5. Apply newly received items from Archipelago server
-        let mut dirty = false;
-        while self.local.applied_item_index < self.items_received.len() {
-            let code = self.items_received[self.local.applied_item_index].item;
-            let ok = apply_item(system, base, &mut save, code, false);
-            if !ok {
-                self.local.pending_consumables.push(code);
-                if let Some(it) = item_by_code(code) {
-                    self.push_feed(FeedLine::plain(
-                        format!("Album full! Queued '{}' until space opens.", it.name),
-                        Color32::from_rgb(233, 196, 106),
-                    ));
-                }
-            }
-            self.local.applied_item_index += 1;
-            dirty = true;
-        }
-        if dirty {
-            self.apply_world_map_unlocks(system, base, &mut save);
-            self.save_local_slot_state();
-        }
-
-        // 6. Scan all 1,671 check locations!
-        system.memory.read_bytes(base, &mut save);
-        let new_checks = self.scan_locations(system, base, &mut save);
+        // 6. Note the checks, and send them now or on the next connect
+        let connected = self.conn_state == ConnState::Connected;
         if !new_checks.is_empty() {
             for &lid in &new_checks {
                 self.missing_locations.remove(&lid);
@@ -554,16 +640,18 @@ impl ApManager {
                 }
             }
             self.save_local_slot_state();
-            let (done, total) = self.summary_counts();
-            self.status_msg = format!("Connected · {done}/{total} checks");
-            if let Some(tx) = &self.tx {
-                let _ = tx.send(WsOut::Checks(new_checks));
+            if connected {
+                let (done, total) = self.summary_counts();
+                self.status_msg = format!("Connected · {done}/{total} checks");
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(WsOut::Checks(new_checks));
+                }
             }
         }
 
         // 7. DeathLink check
         let hp = read_u32(&save, OFF_HP);
-        if self.slot_data.get("death_link").copied().unwrap_or(0) != 0 {
+        if connected && self.slot_data.get("death_link").copied().unwrap_or(0) != 0 {
             if hp == 0 && self.last_hp > 0 && !self.death_sent_for_zero {
                 self.death_sent_for_zero = true;
                 if let Some(tx) = &self.tx {
@@ -577,79 +665,84 @@ impl ApManager {
         self.last_hp = hp;
 
         // 8. Goal completion check
-        if !self.goal_sent && self.is_goal_complete(&save) {
-            self.goal_sent = true;
+        if !self.local.goal_reached && self.is_goal_complete(&save) {
+            self.local.goal_reached = true;
+            self.save_local_slot_state();
+            self.push_feed(FeedLine::plain("GOAL COMPLETED!", Color32::from_rgb(114, 190, 156)));
+        }
+        if self.local.goal_reached && !self.goal_sent && connected {
             if let Some(tx) = &self.tx {
-                let _ = tx.send(WsOut::Goal);
+                self.goal_sent = tx.send(WsOut::Goal).is_ok();
             }
-            self.push_feed(FeedLine::plain("GOAL COMPLETED! Victory sent to Archipelago!", Color32::from_rgb(114, 190, 156)));
         }
     }
 
-    fn ap_granted_thing_bits(&self) -> BTreeSet<u8> {
-        let upto = self.local.applied_item_index.min(self.items_received.len());
-        let mut bits = BTreeSet::new();
-        for ni in &self.items_received[..upto] {
-            if let Some(it) = item_by_code(ni.item) {
-                if it.kind == ApItemKind::Thing {
-                    bits.insert(it.payload as u8);
-                }
-            }
-        }
-        bits
+    /// (kind, payload) of the items this save has been given (those needing no album space)
+    fn granted(&self, ledger: &SaveLedger) -> Vec<(ApItemKind, i32)> {
+        let upto = usize::from(ledger.cursors[0]).min(self.items_received.len());
+        self.items_received[..upto].iter().filter_map(|ni| item_by_code(ni.item)).map(|it| (it.kind, it.payload)).collect()
     }
 
+    /// whether the location's in this seed
+    fn in_seed(&self, id: i64) -> bool {
+        self.missing_locations.contains(&id) || self.checked_locations.contains(&id)
+    }
+
+    /// What a check's vanilla pickup gave is the multiworld's to give. Things and Scraps go once Mario has left the
+    /// pickup's room, and Royal Stickers on the World Map, so no pickup scene is running.
+    fn take_back_vanilla_rewards(
+        &self,
+        system: &mut System,
+        base: u32,
+        save: &mut [u8],
+        ledger: &mut SaveLedger,
+        granted: &[(ApItemKind, i32)],
+    ) {
+        let mp = read_cstr(save, OFF_MAP, 16).to_ascii_lowercase();
+        for (i, &(id, _)) in HEARTS.iter().enumerate() {
+            if self.in_seed(id) && ledger.hearts_taken & 1 << i == 0 && heart_got(save, i) {
+                add_max_hp(system, base, save, -5);
+                ledger.hearts_taken |= 1 << i;
+            }
+        }
+        for loc in &AP_LOCATIONS {
+            let Trigger::ThingBit(bit, room) = loc.trigger else { continue };
+            if self.in_seed(loc.id) && !granted.contains(&(ApItemKind::Thing, i32::from(bit))) && !mp.starts_with(room) {
+                set_thing_bit(system, base, save, bit, false);
+                remove_thing(system, base, save, bit);
+            }
+        }
+        for (id, room) in SCRAP_ROOMS {
+            if !granted.contains(&(ApItemKind::Scrap, i32::from(id))) && !mp.starts_with(room) {
+                remove_scrap(system, base, save, id);
+            }
+        }
+        if mp == "wld" {
+            let mask = (0..5).filter(|&bit| granted.contains(&(ApItemKind::Royal, bit + 1))).fold(0u32, |mask, bit| mask | 1 << bit);
+            set_royal_mask(system, base, save, read_u32(save, OFF_ROYAL_MASK) & !0x1F | mask);
+        }
+    }
+
+    /// Opens exactly the map paths the received items unlock, and closes any the story opened (open_nodes and
+    /// map_flags in worldmap.py)
     fn apply_world_map_unlocks(&self, system: &mut System, base: u32, save: &mut [u8]) {
-        let mode = self.slot_data.get("level_unlock_mode").copied().unwrap_or(0);
-        let req_royals = self.slot_data.get("required_royal_stickers").copied().unwrap_or(5);
-        let mut bits: Vec<u16> = vec![FLAG_W1_START];
-
-        let mut received_names = BTreeSet::new();
-        let mut royal_count = 0i64;
-        for ni in &self.items_received {
-            if let Some(it) = item_by_code(ni.item) {
-                received_names.insert(it.name);
-                if it.kind == ApItemKind::Royal {
-                    royal_count += 1;
-                }
+        let received: BTreeSet<&str> = self.items_received.iter().filter_map(|ni| item_by_code(ni.item)).map(|it| it.name).collect();
+        let nodes = open_nodes(
+            self.slot_data.get("level_unlock_mode").copied().unwrap_or(0),
+            &received,
+            self.slot_data.get("required_royal_stickers").copied().unwrap_or(5),
+        );
+        for (bit, a, b) in MAP_EDGES {
+            set_gflag(system, base, save, bit, nodes.contains(a) && nodes.contains(b));
+        }
+        for (node, bit) in ARRIVAL_FLAGS {
+            if nodes.contains(node) {
+                set_gflag(system, base, save, bit, true);
             }
         }
-
-        if mode == 2 {
-            for w in 0..=5 {
-                bits.extend_from_slice(WORLD_UNLOCK_FLAGS[w]);
-            }
-        } else if mode == 0 {
-            bits.extend_from_slice(WORLD_UNLOCK_FLAGS[1]);
-            if received_names.contains("Surfshine Harbor Unlock") {
-                bits.extend_from_slice(WORLD_UNLOCK_FLAGS[0]);
-            }
-            for w in 2..=5 {
-                let key = format!("World {w} Unlock");
-                if received_names.contains(key.as_str()) {
-                    bits.extend_from_slice(WORLD_UNLOCK_FLAGS[w]);
-                }
-            }
-        } else if mode == 1 {
-            bits.extend_from_slice(WORLD_UNLOCK_FLAGS[1]);
-            for &(kname, kbits) in &LEVEL_UNLOCK_FLAGS {
-                if received_names.contains(kname) {
-                    bits.extend_from_slice(kbits);
-                }
-            }
-        }
-
-        if royal_count >= req_royals {
-            if mode != 1 {
-                bits.extend_from_slice(WORLD_UNLOCK_FLAGS[6]);
-            } else {
-                bits.push(FLAG_W6_START);
-            }
-        }
-        set_gflags_batch(system, base, save, &bits);
     }
 
-    fn scan_locations(&mut self, system: &mut System, base: u32, save: &mut [u8]) -> Vec<i64> {
+    fn scan_locations(&mut self, system: &mut System, base: u32, save: &mut [u8], granted: &[(ApItemKind, i32)]) -> Vec<i64> {
         let mp = read_cstr(save, OFF_MAP, 16).to_ascii_lowercase();
         let raw_lvl = mp.split('_').take(2).collect::<Vec<_>>().join("_");
         let cur_lvl = match raw_lvl.as_str() {
@@ -657,46 +750,43 @@ impl ApManager {
             other => other,
         };
 
-        let granted_things = self.ap_granted_thing_bits();
-        let filter_by_missing = !self.missing_locations.is_empty() || !self.checked_locations.is_empty();
+        let is_granted = |bit: u8| granted.contains(&(ApItemKind::Thing, i32::from(bit)));
+        for loc in &AP_LOCATIONS {
+            let Trigger::ThingBit(bit, room) = loc.trigger else { continue };
+            // he left without picking it up
+            if !mp.starts_with(room) && self.things_lent.remove(&bit) && is_granted(bit) {
+                set_thing_bit(system, base, save, bit, true);
+            }
+        }
         let mut newly = Vec::new();
 
         for loc in &AP_LOCATIONS {
-            if self.checked_locations.contains(&loc.id) || (filter_by_missing && !self.missing_locations.contains(&loc.id)) {
+            if !self.missing_locations.contains(&loc.id) {
                 continue;
             }
             let hit = match loc.trigger {
                 Trigger::GFlag(bits) => bits.iter().any(|&b| get_flag(save, i32::from(b))),
                 Trigger::AFlag(lvl, bits) => cur_lvl == lvl && bits.iter().any(|&b| get_flag(save, i32::from(b))),
-                Trigger::ThingBit(bit, room_prefix) => {
-                    if !granted_things.contains(&bit) {
-                        if get_thing_bit(save, bit) {
-                            set_thing_bit(system, base, save, bit, false);
-                            true
-                        } else {
-                            false
-                        }
+                // just picked up; it stays the multiworld's to give
+                Trigger::ThingBit(bit, _) if !is_granted(bit) => {
+                    let got = get_thing_bit(save, bit);
+                    set_thing_bit(system, base, save, bit, false);
+                    got
+                }
+                // the game only shows a Thing Mario doesn't own, so his is taken away while he's in its room
+                Trigger::ThingBit(bit, room) if mp.starts_with(room) => {
+                    if self.things_lent.insert(bit) {
+                        set_thing_bit(system, base, save, bit, false);
+                        false
                     } else {
-                        let in_room = !room_prefix.is_empty() && mp.starts_with(room_prefix);
-                        if in_room {
-                            if !self.cleared_thing_room_bits.contains(&bit) {
-                                set_thing_bit(system, base, save, bit, false);
-                                self.cleared_thing_room_bits.insert(bit);
-                                false
-                            } else if get_thing_bit(save, bit) {
-                                self.cleared_thing_room_bits.remove(&bit);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            if self.cleared_thing_room_bits.remove(&bit) {
-                                set_thing_bit(system, base, save, bit, true);
-                            }
-                            false
+                        let got = get_thing_bit(save, bit);
+                        if got {
+                            self.things_lent.remove(&bit);
                         }
+                        got
                     }
                 }
+                Trigger::ThingBit(..) => false,
             };
             if hit {
                 newly.push(loc.id);
@@ -945,7 +1035,10 @@ impl ApManager {
                     ui.separator();
                     let (done, total) = self.summary_counts();
                     let royals = self.items_received.iter().filter(|ni| item_by_code(ni.item).is_some_and(|it| it.kind == ApItemKind::Royal)).count();
-                    let things = self.ap_granted_thing_bits().len();
+                    let things = self.items_received[..self.items_in_save.min(self.items_received.len())]
+                        .iter()
+                        .filter(|ni| item_by_code(ni.item).is_some_and(|it| it.kind == ApItemKind::Thing))
+                        .count();
                     let lvl_prefix = current_map.split('_').take(2).collect::<Vec<_>>().join("_").to_ascii_lowercase();
                     let (ldone, ltot) = self.level_counts(match lvl_prefix.as_str() {
                         "mac_m" | "mac_mb" | "mac_mr" => "mac_1",
@@ -1333,22 +1426,46 @@ fn get_flag(save: &[u8], flag: i32) -> bool {
     save.get(from + (bit >> 3)).is_some_and(|&b| ((b >> (bit & 7)) & 1) != 0)
 }
 
-fn set_gflags_batch(system: &mut System, base: u32, save: &mut [u8], bits: &[u16]) {
-    let mut changed = false;
-    for &b in bits {
-        let bit = usize::from(b);
-        if bit < 4096 {
-            let idx = OFF_GAME_FLAGS + (bit >> 3);
-            let mask = 1u8 << (bit & 7);
-            if save[idx] & mask == 0 {
-                save[idx] |= mask;
-                changed = true;
-            }
+fn heart_got(save: &[u8], heart: usize) -> bool {
+    HEARTS[heart].1.iter().any(|&bit| get_flag(save, i32::from(bit)))
+}
+
+fn set_gflag(system: &mut System, base: u32, save: &mut [u8], bit: u16, val: bool) {
+    let at = OFF_GAME_FLAGS + usize::from(bit >> 3);
+    let mask = 1u8 << (bit & 7);
+    let next = if val { save[at] | mask } else { save[at] & !mask };
+    if next != save[at] {
+        save[at] = next;
+        system.memory.write_bytes(base + at as u32, &[next]);
+    }
+}
+
+/// The map nodes the received items unlock (open_nodes in worldmap.py)
+fn open_nodes(mode: i64, received: &BTreeSet<&str>, required_royals: i64) -> BTreeSet<&'static str> {
+    let royals = (1..=5).filter(|w| received.contains(format!("Royal Sticker {w}").as_str())).count() as i64;
+    let mut nodes = BTreeSet::from(["X00"]);
+    for (node, world, level_key) in MAP_NODES {
+        let has_level_key = mode != 1 || received.contains(level_key);
+        let unlocked = match world {
+            6 => royals >= required_royals && has_level_key,
+            1 => true,
+            _ if mode == 2 => true,
+            _ if mode == 1 => has_level_key,
+            0 => received.contains("Surfshine Harbor Unlock"),
+            _ => received.contains(format!("World {world} Unlock").as_str()),
+        };
+        if unlocked {
+            nodes.insert(node);
         }
     }
-    if changed {
-        system.memory.write_bytes(base + OFF_GAME_FLAGS as u32, &save[OFF_GAME_FLAGS..OFF_GAME_FLAGS + 512]);
+    // Worlds 4-6 are reached across the sea, so any of them opens the way through the harbor
+    if MAP_NODES.iter().any(|&(node, world, _)| world >= 4 && nodes.contains(node)) {
+        nodes.insert("X01");
     }
+    if nodes.contains("X01") {
+        nodes.insert("X02");
+    }
+    nodes
 }
 
 fn get_thing_bit(save: &[u8], bit: u8) -> bool {
@@ -1376,31 +1493,67 @@ fn add_coins(system: &mut System, base: u32, save: &mut [u8], delta: i32) {
     system.memory.write_bytes(base + OFF_COINS as u32, &bytes);
 }
 
-fn add_max_hp(system: &mut System, base: u32, save: &mut [u8], delta: u32) {
+fn add_max_hp(system: &mut System, base: u32, save: &mut [u8], delta: i32) {
     let hp = read_u32(save, OFF_HP);
     let max_hp = read_u32(save, OFF_MAX_HP);
-    let new_max = (max_hp + delta).min(175);
-    let new_hp = (hp + delta).min(new_max);
+    let new_max = max_hp.saturating_add_signed(delta).clamp(5, 175);
+    let new_hp = hp.saturating_add_signed(delta.max(0)).min(new_max);
     save[OFF_HP..OFF_HP + 4].copy_from_slice(&new_hp.to_le_bytes());
     save[OFF_MAX_HP..OFF_MAX_HP + 4].copy_from_slice(&new_max.to_le_bytes());
     system.memory.write_bytes(base + OFF_HP as u32, &save[OFF_HP..OFF_HP + 8]);
 }
 
 fn add_album_page(system: &mut System, base: u32, save: &mut [u8], delta: u32) {
-    let pages = read_u32(save, OFF_PAGES).clamp(2, 18);
-    let next = (pages + delta).clamp(2, 18);
+    let pages = read_u32(save, OFF_PAGES).clamp(2, MAX_PAGES);
+    let next = (pages + delta).clamp(2, MAX_PAGES);
     save[OFF_PAGES..OFF_PAGES + 4].copy_from_slice(&next.to_le_bytes());
     system.memory.write_bytes(base + OFF_PAGES as u32, &next.to_le_bytes());
 }
 
+/// Sets the Royal Sticker's bit in the pouch. Not its gf_evt_*_royal_seal flag: that one says its boss was beaten,
+/// which the boss checks, the all_bosses goal and World 3's rooms go by.
 fn give_royal_sticker(system: &mut System, base: u32, save: &mut [u8], world_num: u8) {
     if !(1..=5).contains(&world_num) {
         return;
     }
-    let mask = read_u32(save, OFF_ROYAL_MASK) | (1u32 << (world_num - 1));
-    save[OFF_ROYAL_MASK..OFF_ROYAL_MASK + 4].copy_from_slice(&mask.to_le_bytes());
-    system.memory.write_bytes(base + OFF_ROYAL_MASK as u32, &mask.to_le_bytes());
-    set_gflags_batch(system, base, save, &[ROYAL_GFLAGS[usize::from(world_num - 1)]]);
+    set_royal_mask(system, base, save, read_u32(save, OFF_ROYAL_MASK) | (1u32 << (world_num - 1)));
+}
+
+fn set_royal_mask(system: &mut System, base: u32, save: &mut [u8], mask: u32) {
+    if mask != read_u32(save, OFF_ROYAL_MASK) {
+        save[OFF_ROYAL_MASK..OFF_ROYAL_MASK + 4].copy_from_slice(&mask.to_le_bytes());
+        system.memory.write_bytes(base + OFF_ROYAL_MASK as u32, &mask.to_le_bytes());
+    }
+}
+
+/// takes an unearned Thing out of the pouch list
+fn remove_thing(system: &mut System, base: u32, save: &mut [u8], bit: u8) {
+    let Some(info) = THINGS_INFO.get(usize::from(bit)) else { return };
+    let cnt = (read_u32(save, OFF_THINGS_COUNT) as usize).min(64);
+    let held: Vec<u32> = (0..cnt).map(|i| read_u32(save, OFF_THINGS_LIST + i * 4)).collect();
+    let mut kept: Vec<u32> = held.iter().copied().filter(|&id| id != u32::from(info.real_id)).collect();
+    if kept.len() == cnt {
+        return;
+    }
+    let count = kept.len() as u32;
+    kept.resize(cnt, 0);
+    let raw: Vec<u8> = kept.iter().flat_map(|id| id.to_le_bytes()).collect();
+    save[OFF_THINGS_LIST..OFF_THINGS_LIST + raw.len()].copy_from_slice(&raw);
+    system.memory.write_bytes(base + OFF_THINGS_LIST as u32, &raw);
+    save[OFF_THINGS_COUNT..OFF_THINGS_COUNT + 4].copy_from_slice(&count.to_le_bytes());
+    system.memory.write_bytes(base + OFF_THINGS_COUNT as u32, &count.to_le_bytes());
+}
+
+/// takes an unearned Scrap out of the Scrap Book
+fn remove_scrap(system: &mut System, base: u32, save: &mut [u8], id: u16) {
+    for slot in (0..9 * SLOTS_PER_PAGE).map(|k| OFF_SCRAPBOOK + k / SLOTS_PER_PAGE * PAGE_STRIDE + k % SLOTS_PER_PAGE * 10) {
+        let mark = u16::from_le_bytes([save[slot + 4], save[slot + 5]]);
+        if u16::from_le_bytes([save[slot], save[slot + 1]]) == id && mark != SLOT_GONE {
+            let empty = [0, 0, 0, 0, 0xFF, 0x3F, 0, 0, 0, 0];
+            save[slot..slot + 10].copy_from_slice(&empty);
+            system.memory.write_bytes(base + slot as u32, &empty);
+        }
+    }
 }
 
 fn place_in_pages(
@@ -1469,18 +1622,17 @@ fn place_in_pages(
 }
 
 fn give_album_sticker(system: &mut System, base: u32, save: &mut [u8], sticker_id: u16) -> bool {
-    let pages = (read_u32(save, OFF_PAGES).clamp(1, 18)) as usize;
+    let pages = (read_u32(save, OFF_PAGES).clamp(1, MAX_PAGES)) as usize;
     place_in_pages(system, base, save, ALBUM as usize, pages, sticker_id, sticker_dims, false)
 }
 
 fn give_scrap(system: &mut System, base: u32, save: &mut [u8], scrap_id: u16) -> bool {
-    set_gflags_batch(system, base, save, &[109]);
+    set_gflag(system, base, save, 109, true);
     place_in_pages(system, base, save, OFF_SCRAPBOOK, 9, scrap_id, scrap_dims, true)
 }
 
-fn give_thing(system: &mut System, base: u32, save: &mut [u8], bit: u8, resync_only: bool) -> bool {
+fn give_thing(system: &mut System, base: u32, save: &mut [u8], bit: u8) -> bool {
     let Some(info) = THINGS_INFO.get(usize::from(bit)) else { return true };
-    let already_had = get_thing_bit(save, bit);
     set_thing_bit(system, base, save, bit, true);
 
     let cnt = (read_u32(save, OFF_THINGS_COUNT) as usize).min(64);
@@ -1494,14 +1646,13 @@ fn give_thing(system: &mut System, base: u32, save: &mut [u8], bit: u8, resync_o
         save[OFF_THINGS_COUNT..OFF_THINGS_COUNT + 4].copy_from_slice(&new_cnt.to_le_bytes());
         system.memory.write_bytes(base + OFF_THINGS_COUNT as u32, &new_cnt.to_le_bytes());
     }
-    set_gflags_batch(system, base, save, &[109, 110]);
-    if !resync_only || !already_had {
-        let _ = give_album_sticker(system, base, save, info.sticker_id);
-    }
+    set_gflag(system, base, save, 109, true);
+    set_gflag(system, base, save, 110, true);
+    let _ = give_album_sticker(system, base, save, info.sticker_id);
     true
 }
 
-fn apply_item(system: &mut System, base: u32, save: &mut [u8], code: i64, resync_only: bool) -> bool {
+fn apply_item(system: &mut System, base: u32, save: &mut [u8], code: i64, ledger: &mut SaveLedger, resync_only: bool) -> bool {
     let Some(it) = item_by_code(code) else { return true };
     match it.kind {
         ApItemKind::Royal => {
@@ -1509,11 +1660,16 @@ fn apply_item(system: &mut System, base: u32, save: &mut [u8], code: i64, resync
             true
         }
         ApItemKind::WorldKey | ApItemKind::LevelKey | ApItemKind::Comet => true,
-        ApItemKind::Thing => give_thing(system, base, save, it.payload as u8, resync_only),
+        // the Thing itself may have been used since
+        ApItemKind::Thing if resync_only => {
+            set_thing_bit(system, base, save, it.payload as u8, true);
+            true
+        }
+        ApItemKind::Thing => give_thing(system, base, save, it.payload as u8),
         ApItemKind::Scrap => give_scrap(system, base, save, it.payload as u16),
         _ if resync_only => true,
         ApItemKind::Heart => {
-            add_max_hp(system, base, save, it.payload as u32);
+            add_max_hp(system, base, save, it.payload);
             true
         }
         ApItemKind::Page => {
@@ -1525,13 +1681,14 @@ fn apply_item(system: &mut System, base: u32, save: &mut [u8], code: i64, resync
             true
         }
         ApItemKind::DoorPack => {
-            let mut placed = 0;
-            for _ in 0..3 {
-                if give_album_sticker(system, base, save, 0x77) {
-                    placed += 1;
+            while ledger.pack_placed < 3 {
+                if !give_album_sticker(system, base, save, 0x77) {
+                    return false;
                 }
+                ledger.pack_placed += 1;
             }
-            placed > 0
+            ledger.pack_placed = 0;
+            true
         }
         ApItemKind::Sticker => give_album_sticker(system, base, save, it.payload as u16),
         ApItemKind::Trap => {
@@ -1575,7 +1732,7 @@ pub fn render_demo_pictures(backdrop: &std::path::Path, out_dir: &std::path::Pat
     for code in 77440100..77440111 {
         mgr.items_received.push(NetItem { item: code, location: 3, player: 2, flags: 1 });
     }
-    mgr.local.applied_item_index = mgr.items_received.len();
+    mgr.items_in_save = mgr.items_received.len();
 
     let span = |t: &str, c: Color32| FeedSpan { text: t.to_owned(), color: c };
     let me = Color32::from_rgb(238, 175, 245);
@@ -1649,4 +1806,33 @@ pub fn render_demo_pictures(backdrop: &std::path::Path, out_dir: &std::path::Pat
     crate::menus::picture_over((1280, 720), Some(backdrop), &out_dir.join("archipelago-menu.png"), |ctx| {
         mgr.draw_ui(ctx, true, "hei_5_00", 8.0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_is_kept_in_the_save_for_its_seed_only() {
+        let ledger = SaveLedger { tag: seed_tag("SEED_1"), cursors: [300, 2, 1], pack_placed: 2, coins_granted: true, hearts_taken: 0x8001 };
+        let mut save = vec![0u8; SAVE_SIZE];
+        assert_eq!(SaveLedger::read(&save, ledger.tag), None);
+        save[OFF_LEDGER..OFF_LEDGER + LEDGER_SIZE].copy_from_slice(&ledger.to_bytes());
+        assert_eq!(SaveLedger::read(&save, ledger.tag), Some(ledger));
+        assert_eq!(SaveLedger::read(&save, seed_tag("SEED_2")), None);
+        // the same bytes as memory_bridge.py's, see test_client_items in tools/test_apworld.py
+        assert_eq!(ledger.to_bytes(), [0xE8, 0x89, 0xB2, 0x1E, 44, 1, 2, 0, 1, 0, 2, 1, 1, 128]);
+    }
+
+    #[test]
+    fn map_opens_what_was_received() {
+        let world_3 = BTreeSet::from(["World 3 Unlock"]);
+        let nodes = open_nodes(0, &world_3, 5);
+        assert!(nodes.contains("A06") && nodes.contains("C12") && !nodes.contains("B01") && !nodes.contains("X01"));
+        let level = BTreeSet::from(["Level Unlock: W4-1 Snow Rise"]);
+        let nodes = open_nodes(1, &level, 5);
+        assert!(nodes.contains("D01") && nodes.contains("X02") && !nodes.contains("D02") && !nodes.contains("F01"));
+        let royals = BTreeSet::from(["Royal Sticker 1", "Royal Sticker 4"]);
+        assert!(open_nodes(2, &royals, 2).contains("F03") && !open_nodes(2, &royals, 3).contains("F01"));
+    }
 }

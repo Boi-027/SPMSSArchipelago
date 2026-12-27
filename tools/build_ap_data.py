@@ -164,7 +164,7 @@ def is_secret_door_room(room: str) -> bool:
 #   secret_door: bool (requires SL_DOOR / Secret Door access)
 #   trigger: tuple describing how client detects it:
 #       ("gflag", [bit1, bit2, ...])            -- global flag bit(s) at save + 0x1B44
-#       ("thing_bit", bit_0_to_63)              -- Thing acquired bitmask at save + 0xFA0
+#       ("thing_bit", bit_0_to_63)              -- Thing acquired bitmask at save + 0xE60
 #       ("aflag", level_prefix, [flag1, ...])   -- area flag (>=10000) while in level_prefix
 #   req_things: list[str] (logical requirements, filled in rules.py / region rules)
 
@@ -407,7 +407,7 @@ TOAD_AND_EVENT_CHECKS = [
     ("W6-2 Bowser Jr.'s Flotilla - Flip Bullet Bill Cannon", "puzzle", "w6_sky", [sw["gf_w6_killer_cannon_lock"]]),
     # Shop & Sling-a-Thing interactions
     ("Decalburg - First Sticker Shop Purchase", "shop", "mac_1", [sw["gf_shop_buy_02"], sw["gf_shop_thanks"]]),
-    ("Decalburg - Fling First Thing (Sling-a-Thing)", "shop", "mac_1", [sw["gf_pouch_get_monoart"], sw["gf_evt_mac_monoart_created"]]),
+    ("Decalburg - Fling First Thing (Sling-a-Thing)", "shop", "mac_1", [sw["gf_evt_mac_monoart_created"]]),
     ("Decalburg - First Shady Toad Thing Purchase", "shop", "mac_1", [sw["gf_monoshop_thanks"]]),
     ("W1-5 Whammino Mountain - Visit Mountain Shop", "shop", "iwa_4", [sw["gf_shop_hi_saka"]]),
     ("W3-6 Outlook Point - Visit Forest Shop", "shop", "w3_dor", [sw["gf_shop_hi_mori"]]),

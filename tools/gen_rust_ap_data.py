@@ -6,8 +6,10 @@ sys.path.insert(0, ROOT)
 
 # Load worlds/sticker_star/data.py and items.py using our test_apworld shim
 import tools.test_apworld  # noqa: F401
-from worlds.sticker_star.data import GOAL_FLAGS, LEVELS, LOCATIONS, THINGS, WORLD_MAP_FLAGS
-from worlds.sticker_star.items import ITEM_TABLE
+from worlds.sticker_star.data import GOAL_FLAGS, LOCATIONS, THINGS
+from worlds.sticker_star.items import ITEM_TABLE, KEY_STICKER_IDS
+from worlds.sticker_star.locations import HEART_LOCATIONS, SCRAP_ROOMS
+from worlds.sticker_star.worldmap import ARRIVAL_FLAGS, EDGES, NODES
 
 out_rs = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "patch", "ap_data.rs")
 
@@ -110,41 +112,29 @@ for loc in LOCATIONS:
     lines.append(f"    ApLoc {{ id: {loc['id']}, name: {q(loc['name'])}, level: {q(loc['level'])}, trigger: {ts} }},")
 lines.append("];\n")
 
-# World map unlock flag arrays
-WORLD_ALL_FLAGS = {
-    0: [WORLD_MAP_FLAGS["gf_wm_x00_x01"], WORLD_MAP_FLAGS["gf_wm_x01_x02"]],
-    1: [WORLD_MAP_FLAGS[k] for k in ("gf_wm_x00_a01", "gf_wm_a01_a02", "gf_wm_a02_a03", "gf_wm_a03_a04", "gf_wm_a03_a05", "gf_wm_a04_a06", "gf_wm_a05_a06")],
-    2: [WORLD_MAP_FLAGS[k] for k in ("gf_wm_x00_b01", "gf_wm_b01_b02", "gf_wm_b02_b03", "gf_wm_b03_b04", "gf_wm_b03_b05", "gf_wm_b04_b01")],
-    3: [WORLD_MAP_FLAGS[k] for k in ("gf_wm_x00_c01", "gf_wm_c01_c03", "gf_wm_c02_c03", "gf_wm_c02_c11", "gf_wm_c03_c06", "gf_wm_c04_c03", "gf_wm_c05_c02", "gf_wm_c05_c08", "gf_wm_c06_c05", "gf_wm_c06_c07", "gf_wm_c06_c09", "gf_wm_c07_c04", "gf_wm_c08_c09", "gf_wm_c08_c12", "gf_wm_c09_c10", "gf_wm_c10_c07")],
-    4: [WORLD_MAP_FLAGS[k] for k in ("gf_wm_x00_x01", "gf_wm_x01_x02", "gf_wm_x02_d01", "gf_wm_d01", "gf_wm_d01_d02", "gf_wm_d01_d04", "gf_wm_d02_d03", "gf_wm_d03_d06", "gf_wm_d04_d05")],
-    5: [WORLD_MAP_FLAGS[k] for k in ("gf_wm_x00_x01", "gf_wm_x01_x02", "gf_wm_x02_e01", "gf_wm_e01", "gf_wm_e01_e02", "gf_wm_e02_e03", "gf_wm_e03_e01", "gf_wm_e03_e04", "gf_wm_e04_e05", "gf_wm_e05_e06")],
-    6: [WORLD_MAP_FLAGS[k] for k in ("gf_wm_x00_x01", "gf_wm_x01_x02", "gf_wm_x02_f01", "gf_wm_f01_f02", "gf_wm_f02_f03")],
-}
-lines.append("pub const WORLD_UNLOCK_FLAGS: [&[u16]; 7] = [")
-for w in range(7):
-    lines.append("    &[" + ", ".join(str(b) for b in WORLD_ALL_FLAGS[w]) + "],")
+lines.append(f"/// (map node, its world, its level key), see worldmap.py\npub const MAP_NODES: [(&str, u8, &str); {len(NODES)}] = [")
+for node, (_, lname, world) in NODES.items():
+    lines.append(f"    ({q(node)}, {world}, {q('Level Unlock: ' + lname)}),")
 lines.append("];\n")
-
-lvl_entries = []
-for _prefix, _lname, _wld, _node in LEVELS:
-    nlow = _node.lower()
-    matched = [bit for k, bit in WORLD_MAP_FLAGS.items() if k.endswith(f"_{nlow}") or k == f"gf_wm_{nlow}"]
-    if _wld in (4, 5, 6):
-        matched += [WORLD_MAP_FLAGS["gf_wm_x00_x01"], WORLD_MAP_FLAGS["gf_wm_x01_x02"]]
-    lvl_entries.append((f"Level Unlock: {_lname}", sorted(set(matched))))
-
-lines.append(f"pub const LEVEL_UNLOCK_FLAGS: [(&str, &[u16]); {len(lvl_entries)}] = [")
-for kname, bits in lvl_entries:
-    lines.append(f"    ({q(kname)}, &[" + ", ".join(str(b) for b in bits) + "]),")
+lines.append(f"/// (flag, node, node) of every map path\npub const MAP_EDGES: [(u16, &str, &str); {len(EDGES)}] = [")
+for bit, a, b in EDGES:
+    lines.append(f"    ({bit}, {q(a)}, {q(b)}),")
 lines.append("];\n")
-
-lines.append(f"pub const FLAG_W1_START: u16 = {WORLD_MAP_FLAGS['gf_wm_x00_a01']};")
-lines.append(f"pub const FLAG_W6_START: u16 = {WORLD_MAP_FLAGS['gf_wm_x02_f01']};")
+lines.append(f"pub const ARRIVAL_FLAGS: [(&str, u16); {len(ARRIVAL_FLAGS)}] = [" + ", ".join(f"({q(n)}, {b})" for n, b in ARRIVAL_FLAGS.items()) + "];")
+lines.append(f"/// location & flags of each HP-Up Heart, in SaveLedger::hearts_taken bit order\npub const HEARTS: [(i64, &[u16]); {len(HEART_LOCATIONS)}] = [")
+for loc in HEART_LOCATIONS:
+    lines.append(f"    ({loc['id']}, &[" + ", ".join(str(b) for b in loc["trigger"][1]) + "]),")
+lines.append("];")
+lines.append(f"/// Scrap item & the room its vanilla pickup is in\npub const SCRAP_ROOMS: [(u16, &str); {len(SCRAP_ROOMS)}] = [")
+for name, room in SCRAP_ROOMS.items():
+    lines.append(f"    ({ITEM_TABLE[name].payload:#x}, {q(room)}),")
+lines.append("];")
+lines.append(f"/// Battle Stickers the logic asks for, given before the others\npub const KEY_STICKERS: [u16; {len(KEY_STICKER_IDS)}] = [" + ", ".join(hex(i) for i in sorted(KEY_STICKER_IDS)) + "];\n")
 lines.append(f"pub const FLAG_PARADE_SEEN: u16 = {GOAL_FLAGS['parade_seen']};")
 lines.append(f"pub const FLAG_MUSEUM_ALL: u16 = {GOAL_FLAGS['museum_all_clear']};")
 lines.append(f"pub const FLAG_MUSEUM_BTL: u16 = {GOAL_FLAGS['museum_battle_clear']};")
 lines.append(f"pub const FLAG_MUSEUM_THG: u16 = {GOAL_FLAGS['museum_thing_clear']};")
-lines.append("pub const ROYAL_GFLAGS: [u16; 5] = [219, 248, 317, 375, 399];\n")
+lines.append("pub const ROYAL_GFLAGS: [u16; 5] = [" + ", ".join(str(GOAL_FLAGS[f"royal_{w}"]) for w in range(1, 6)) + "];\n")
 
 with open(out_rs, "w", encoding="utf-8") as f:
     f.write("\n".join(lines))

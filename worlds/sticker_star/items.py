@@ -28,6 +28,10 @@ PROGRESSION_THINGS = {
 }
 
 
+# Battle Stickers the logic asks for
+KEY_BATTLE_STICKERS = {"Fire Flower", "Tail", "Shiny Tail", "Eekhammer", "Baahammer", "Secret Door"}
+
+
 def _build_item_table() -> Dict[str, ItemData]:
     table: Dict[str, ItemData] = {}
     cid = BASE_ID + 10000
@@ -98,7 +102,6 @@ def _build_item_table() -> Dict[str, ItemData]:
 
     # 8. All 96 Battle Stickers (IDs 0x0F..0x47, 0x5A..0x80)
     # Needed for Museumsanity (progression_skip_balancing when museum is active, useful/filler otherwise; safe as useful/progression_skip_balancing)
-    KEY_BATTLE_STICKERS = {"Fire Flower", "Tail", "Shiny Tail", "Eekhammer", "Baahammer", "Secret Door"}
     for sid, sname in sorted(ENGLISH_STICKERS.items()):
         if sname.startswith("Thing:"):
             continue
@@ -120,6 +123,7 @@ def _build_item_table() -> Dict[str, ItemData]:
 
 
 ITEM_TABLE: Dict[str, ItemData] = _build_item_table()
+KEY_STICKER_IDS = {ITEM_TABLE[f"Sticker: {name}"].payload for name in KEY_BATTLE_STICKERS}
 ITEM_ID_TO_NAME: Dict[int, str] = {d.code: name for name, d in ITEM_TABLE.items()}
 
 FILLER_ITEMS = [
@@ -138,3 +142,10 @@ TRAP_ITEMS = [
     "Coin Tax Trap",
     "Worn-Out Sticker Trap",
 ]
+
+
+def item_lane(data: ItemData) -> int:
+    """Which SaveLedger cursor an item goes by: 0 needs no album space, 1 key stickers, 2 other stickers."""
+    if data.kind == "door_pack" or (data.kind == "sticker" and data.payload in KEY_STICKER_IDS):
+        return 1
+    return 2 if data.kind == "sticker" else 0

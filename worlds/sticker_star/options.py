@@ -42,7 +42,8 @@ class LevelUnlockMode(Choice):
     How World Map levels unlock:
     - world_keys: Worlds 1-5 are unlocked by receiving 'World X Unlock' items (World 1 is open from the start).
       Within an unlocked world, all levels on the World Map open up for flexible exploration!
-    - level_keys: Every individual level (except Decalburg and W1-1) requires its own Level Unlock item.
+    - level_keys: Every level outside World 1 requires its own Level Unlock item. The map is walked level by level, so the
+      levels on the way there have to be unlocked too.
     - open_worlds: Worlds 1-5 and all their levels are unlocked on the World Map from the start (World 6 still requires Royal Stickers).
     """
     display_name = "Level Unlock Mode"
@@ -100,7 +101,7 @@ class StartingCoins(Range):
     display_name = "Starting Coins"
     range_start = 0
     range_end = 999
-    default = 100
+    default = 150
 
 
 class DeathLink(Toggle):

@@ -22,7 +22,7 @@ import time
 import urllib.request
 from typing import Callable, Dict, Optional, Tuple
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REPO = "https://github.com/Boi-027/SPMSSArchipelago"
 LATEST_API = "https://api.github.com/repos/Boi-027/SPMSSArchipelago/releases/latest"
 SOURCE_NAME = "Sticker Star Remaster 1.1"

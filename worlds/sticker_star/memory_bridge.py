@@ -8,7 +8,8 @@ HP-Up Hearts, Album Pages, Coins, and Traps) directly into live memory.
 import ctypes
 import ctypes.wintypes as wt
 import struct
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import AbstractSet, Iterable, List, Optional, Tuple
 
 # Win32 constants
 PROCESS_VM_OPERATION = 0x0008
@@ -32,20 +33,23 @@ OFF_COINS = 0x148          # u32 (max 9999)
 OFF_HP = 0x14C             # u32
 OFF_MAX_HP = 0x150         # u32
 OFF_ROYAL_MASK = 0x180     # u32 bitmask (bit 0..4 = Royal Stickers 1..5, bit 5 = Gold)
-OFF_ALBUM = 0x1E0          # 18 pages * 0xA0 bytes (each page = 15 slots * 10 bytes + 10 byte tail)
+OFF_ALBUM = 0x1E0          # 8 pages * 0xA0 bytes (each page = 15 slots * 10 bytes + 10 byte tail)
 OFF_SCRAPBOOK = 0x6E0      # 9 pages * 0xA0 bytes (Scrap Book slots!)
-OFF_PAGES = 0xD24          # u32 album page count (2..18)
-OFF_THINGS_LIST = 0xE98    # u32[64] acquired Thing item IDs
-OFF_THINGS_COUNT = 0xF98   # u32 acquired Thing count
-OFF_THINGS_MASK = 0xFA0    # u64 bitmask of acquired Things (bits 0..63)
+OFF_PAGES = 0xD24          # u32 album page count (2..8)
+OFF_THINGS_LIST = 0xD58    # u32[64] acquired Thing item IDs
+OFF_THINGS_COUNT = 0xE58   # u32 acquired Thing count
+OFF_THINGS_MASK = 0xE60    # u64 bitmask of acquired Things (bits 0..63)
 OFF_GS_BYTES = 0x1A04      # u8[256] gsSwitchTable bytes
 OFF_GAME_FLAGS = 0x1B44    # bit array gfSwitchTable (0..4095)
 OFF_AREA_FLAGS = 0x1E04    # bit array afSwitchTable (10000+ -> bit - 10000)
+OFF_LEDGER = 0x1C60        # SaveLedger, in global flags 2272..2383: the game names none of 1446..2559
 
+MAX_PAGES = 8              # the Scrap Book comes right after
 PAGE_STRIDE = 0xA0
 SLOTS_PER_PAGE = 15
 SLOT_GONE = 0x3FFF
 SLOT_USED = 0x4000
+EMPTY_SLOT = struct.pack("<HhHhh", 0, 0, SLOT_GONE, 0, 0)
 PAGE_WIDE = 250
 PAGE_HIGH = 150
 
@@ -83,6 +87,39 @@ SCRAP_DIMS = {
     0x140: (100, 100),  # PK_W5_WAN_PIT
     0x145: (125, 125),  # PK_W5_MAG_FLOOR
 }
+
+
+LEDGER_FORMAT = "<I3HBBH"
+LEDGER_SIZE = struct.calcsize(LEDGER_FORMAT)
+
+
+def seed_tag(seed_key: str) -> int:
+    """FNV-1a of the seed & slot, never 0 (a save with no ledger)."""
+    h = 0x811C9DC5
+    for b in seed_key.encode("utf-8"):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h or 1
+
+
+@dataclass
+class SaveLedger:
+    """What this save file has been given. It lives in the save itself, so quitting without saving, or starting
+    another file, rolls it back together with the items. Same layout as SaveLedger in patch/archipelago.rs."""
+    tag: int
+    # how far into the received items each lane is: 0 applied at once, 1 key stickers, 2 other stickers;
+    # the sticker lanes wait for album space without holding up lane 0
+    cursors: List[int] = field(default_factory=lambda: [0, 0, 0])
+    pack_placed: int = 0        # stickers already placed from the Secret Door pack lane 1 is at
+    coins_granted: bool = False
+    hearts_taken: int = 0       # bit per HEART_LOCATIONS entry whose vanilla +5 HP was taken back
+
+    @classmethod
+    def read(cls, save: bytes, tag: int) -> Optional["SaveLedger"]:
+        got, c0, c1, c2, placed, coins, hearts = struct.unpack_from(LEDGER_FORMAT, save, OFF_LEDGER)
+        return cls(tag, [c0, c1, c2], placed, bool(coins), hearts) if got == tag else None
+
+    def pack(self) -> bytes:
+        return struct.pack(LEDGER_FORMAT, self.tag, *self.cursors, self.pack_placed, int(self.coins_granted), self.hearts_taken)
 
 
 class PROCESSENTRY32(ctypes.Structure):
@@ -353,37 +390,68 @@ class ZakuroBridge:
 
     # --- Live memory writers ---
 
-    def set_global_flag(self, bit: int, value: bool = True) -> bool:
-        if not self.save_addr or not (0 <= bit < 4096):
-            return False
-        byte_addr = self.save_addr + OFF_GAME_FLAGS + (bit >> 3)
-        cur = self.read_mem(byte_addr, 1)
-        if not cur:
-            return False
-        b = cur[0]
-        nb = (b | (1 << (bit & 7))) if value else (b & ~(1 << (bit & 7)))
-        if nb == b:
-            return True
-        return self.write_mem(byte_addr, bytes([nb]))
-
-    def set_global_flags_batch(self, bits: List[int]) -> bool:
-        if not self.save_addr or not bits:
+    def write_flags(self, on: Iterable[int], off: Iterable[int] = ()) -> bool:
+        """Sets and clears global flags, writing only the bytes that change: the game runs meanwhile."""
+        if not self.save_addr:
             return False
         raw = self.read_mem(self.save_addr + OFF_GAME_FLAGS, 512)
         if not raw:
             return False
         arr = bytearray(raw)
-        changed = False
-        for bit in bits:
-            if 0 <= bit < 4096:
-                idx = bit >> 3
-                m = 1 << (bit & 7)
-                if not (arr[idx] & m):
-                    arr[idx] |= m
-                    changed = True
-        if not changed:
+        for bit in off:
+            arr[bit >> 3] &= ~(1 << (bit & 7)) & 0xFF
+        for bit in on:
+            arr[bit >> 3] |= 1 << (bit & 7)
+        return all([self.write_mem(self.save_addr + OFF_GAME_FLAGS + i, arr[i:i + 1]) for i in range(512) if arr[i] != raw[i]])
+
+    def write_ledger(self, ledger: SaveLedger) -> bool:
+        return bool(self.save_addr) and self.write_mem(self.save_addr + OFF_LEDGER, ledger.pack())
+
+    def remove_things(self, real_ids: AbstractSet[int]) -> bool:
+        """Takes unearned Things out of the pouch list."""
+        save = self.read_save()
+        if not save:
+            return False
+        cnt = min(64, struct.unpack_from("<I", save, OFF_THINGS_COUNT)[0])
+        held = list(struct.unpack_from(f"<{cnt}I", save, OFF_THINGS_LIST))
+        kept = [rid for rid in held if rid not in real_ids]
+        if len(kept) == cnt:
             return True
-        return self.write_mem(self.save_addr + OFF_GAME_FLAGS, bytes(arr))
+        return (
+            self.write_mem(self.save_addr + OFF_THINGS_LIST, struct.pack(f"<{cnt}I", *kept, *[0] * (cnt - len(kept))))
+            and self.write_mem(self.save_addr + OFF_THINGS_COUNT, struct.pack("<I", len(kept)))
+        )
+
+    def remove_scraps(self, scrap_ids: AbstractSet[int]) -> bool:
+        """Takes unearned Scraps out of the Scrap Book."""
+        save = self.read_save()
+        if not save:
+            return False
+        ok = True
+        for page in range(9):
+            for k in range(SLOTS_PER_PAGE):
+                soff = OFF_SCRAPBOOK + page * PAGE_STRIDE + k * 10
+                sid, _, mark = struct.unpack_from("<HhH", save, soff)
+                if sid in scrap_ids and mark != SLOT_GONE:
+                    ok = self.write_mem(self.save_addr + soff, EMPTY_SLOT) and ok
+        return ok
+
+    def set_royal_mask(self, worlds: Iterable[int]) -> bool:
+        """Keeps only the given worlds' Royal Stickers (the Gold one, bit 5, isn't touched)."""
+        raw = self.read_mem(self.save_addr + OFF_ROYAL_MASK, 4) if self.save_addr else None
+        if not raw:
+            return False
+        cur = struct.unpack("<I", raw)[0]
+        new = (cur & ~0x1F) | sum(1 << (w - 1) for w in set(worlds))
+        return new == cur or self.write_mem(self.save_addr + OFF_ROYAL_MASK, struct.pack("<I", new))
+
+    def set_thing_bit(self, bit: int, value: bool) -> bool:
+        raw = self.read_mem(self.save_addr + OFF_THINGS_MASK, 8) if self.save_addr else None
+        if not raw:
+            return False
+        mask = struct.unpack("<Q", raw)[0]
+        mask = mask | 1 << bit if value else mask & ~(1 << bit)
+        return self.write_mem(self.save_addr + OFF_THINGS_MASK, struct.pack("<Q", mask))
 
     def add_coins(self, delta: int) -> bool:
         if not self.save_addr:
@@ -402,8 +470,8 @@ class ZakuroBridge:
         if not raw:
             return False
         hp, max_hp = struct.unpack("<II", raw)
-        new_max = min(175, max_hp + delta)
-        new_hp = min(new_max, hp + delta)
+        new_max = max(5, min(175, max_hp + delta))
+        new_hp = min(new_max, hp + max(0, delta))
         return self.write_mem(self.save_addr + OFF_HP, struct.pack("<II", new_hp, new_max))
 
     def set_hp(self, new_hp: int) -> bool:
@@ -418,21 +486,19 @@ class ZakuroBridge:
         if not raw:
             return False
         pages = struct.unpack("<I", raw)[0]
-        new_pages = max(2, min(18, pages + count))
+        new_pages = max(2, min(MAX_PAGES, pages + count))
         return self.write_mem(self.save_addr + OFF_PAGES, struct.pack("<I", new_pages))
 
     def give_royal_sticker(self, world_num: int) -> bool:
-        """Sets Royal Sticker bit in Pouch (+0x180) AND its world royal_seal global flag."""
+        """Sets the Royal Sticker's bit in the pouch (+0x180). Not its gf_evt_*_royal_seal flag: that one says its boss
+        was beaten, which the boss checks, the all_bosses goal and World 3's rooms go by."""
         if not self.save_addr or not (1 <= world_num <= 5):
             return False
         raw = self.read_mem(self.save_addr + OFF_ROYAL_MASK, 4)
         if not raw:
             return False
         mask = struct.unpack("<I", raw)[0] | (1 << (world_num - 1))
-        ok = self.write_mem(self.save_addr + OFF_ROYAL_MASK, struct.pack("<I", mask))
-        royal_gflags = {1: 219, 2: 248, 3: 317, 4: 375, 5: 399}
-        self.set_global_flag(royal_gflags[world_num], True)
-        return ok
+        return self.write_mem(self.save_addr + OFF_ROYAL_MASK, struct.pack("<I", mask))
 
     @staticmethod
     def _sticker_dims(item_id: int) -> Tuple[int, int]:
@@ -447,7 +513,7 @@ class ZakuroBridge:
         save = self.read_save()
         if not save:
             return False
-        pages = max(1, min(18, struct.unpack_from("<I", save, OFF_PAGES)[0]))
+        pages = max(1, min(MAX_PAGES, struct.unpack_from("<I", save, OFF_PAGES)[0]))
         w, h = self._sticker_dims(sticker_id)
 
         for page in range(pages):
@@ -479,8 +545,8 @@ class ZakuroBridge:
     def give_thing(self, thing_bit: int, real_item_id: int, sticker_id: int) -> bool:
         """
         Grants a Thing:
-          1. Sets its bit in OFF_THINGS_MASK (+0xFA0) so Sling-a-Thing and Shady Toad Thing Shop unlock it permanently.
-          2. Appends real_item_id to OFF_THINGS_LIST (+0xE98) / OFF_THINGS_COUNT (+0xF98) if not already in the pouch.
+          1. Sets its bit in OFF_THINGS_MASK (+0xE60) so Sling-a-Thing and Shady Toad Thing Shop unlock it permanently.
+          2. Appends real_item_id to OFF_THINGS_LIST (+0xD58) / OFF_THINGS_COUNT (+0xE58) if not already in the pouch.
           3. Sets gf_pouch_get_monoart (110) & gf_pouch_get_mappiece (109) so Sling-a-Thing & Scrap Book UI are enabled.
           4. Also places one ready-to-use Thing Sticker directly into the player's Album (if space permits)!
         """
@@ -499,7 +565,7 @@ class ZakuroBridge:
             self.write_mem(self.save_addr + OFF_THINGS_LIST + cnt * 4, struct.pack("<I", real_item_id))
             self.write_mem(self.save_addr + OFF_THINGS_COUNT, struct.pack("<I", cnt + 1))
 
-        self.set_global_flags_batch([109, 110])
+        self.write_flags([109, 110])
         # Best-effort place a copy of its sticker into the album too (if album full, player can fling/buy it anytime!)
         self.give_sticker(sticker_id)
         return ok
@@ -509,7 +575,7 @@ class ZakuroBridge:
         save = self.read_save()
         if not save:
             return False
-        self.set_global_flag(109, True)  # gf_pouch_get_mappiece
+        self.write_flags([109])  # gf_pouch_get_mappiece
 
         # Check if already present in Scrap Book
         for page in range(9):

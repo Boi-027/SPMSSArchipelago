@@ -2,10 +2,11 @@
 from typing import Dict, List, Set
 from BaseClasses import CollectionState, Location, MultiWorld, Region
 from worlds.generic.Rules import set_rule
-from .data import ENGLISH_STICKERS, LEVELS, LOCATIONS, THINGS
+from .data import ENGLISH_STICKERS, LEVELS, LOCATIONS, SCRAPS, THINGS
+from .options import Goal, LevelUnlockMode, StickerStarOptions
+from .worldmap import EDGES, NODES, SEA_NODE
 
 LEVEL_MAP = {p: (name, wld, node) for p, name, wld, node in LEVELS}
-from .options import Goal, LevelUnlockMode, StickerStarOptions
 
 
 class StickerStarLocation(Location):
@@ -16,6 +17,11 @@ ALL_LOCATION_NAME_TO_ID: Dict[str, int] = {loc["name"]: loc["id"] for loc in LOC
 ALL_LOCATION_BY_NAME: Dict[str, dict] = {loc["name"]: loc for loc in LOCATIONS}
 
 THING_BY_STICKER_NAME: Dict[str, str] = {t["sticker"]: f"Thing: {t['english']}" for t in THINGS}
+
+# The 16 HP-Up Hearts, in SaveLedger.hearts_taken bit order
+HEART_LOCATIONS: List[dict] = [loc for loc in LOCATIONS if loc["category"] == "heart"]
+# Scrap item name -> the room its vanilla pickup is in
+SCRAP_ROOMS: Dict[str, str] = {SCRAPS[loc["scrap_sort"]][1]: loc["room"] for loc in LOCATIONS if loc["category"] == "scrap"}
 
 # Map internal SL_* battle sticker names to AP item names ("Sticker: <English>")
 # Build reverse map from ENGLISH_STICKERS via data.py's museum sticker names
@@ -272,33 +278,37 @@ def build_regions_and_locations(multiworld: MultiWorld, player: int, opts: Stick
         level_regions[prefix] = reg
 
         # Connect from Decalburg based on LevelUnlockMode
+        if opts.level_unlock_mode == LevelUnlockMode.option_level_keys:
+            continue  # connected along the map's paths below
         if wld == 6:
             req_royals = int(opts.required_royal_stickers)
-            if opts.level_unlock_mode == LevelUnlockMode.option_level_keys:
-                key_name = f"Level Unlock: {lname}"
-                decalburg.connect(reg, rule=lambda s, p=player, r=req_royals, k=key_name: has_royal_count(s, p, r) and s.has(k, p))
-            else:
-                decalburg.connect(reg, rule=lambda s, p=player, r=req_royals: has_royal_count(s, p, r))
-        elif opts.level_unlock_mode == LevelUnlockMode.option_open_worlds:
+            decalburg.connect(reg, rule=lambda s, p=player, r=req_royals: has_royal_count(s, p, r))
+        elif wld == 1 or opts.level_unlock_mode == LevelUnlockMode.option_open_worlds:
             decalburg.connect(reg)
-        elif opts.level_unlock_mode == LevelUnlockMode.option_world_keys:
-            if prefix == "mac_2":
-                decalburg.connect(reg, rule=lambda s, p=player: s.has("Surfshine Harbor Unlock", p))
-            elif wld == 1:
-                decalburg.connect(reg)
-            elif wld in (2, 3):
-                key_name = f"World {wld} Unlock"
-                decalburg.connect(reg, rule=lambda s, p=player, k=key_name: s.has(k, p))
+        else:
+            # Worlds 4 & 5 are across the sea, but their unlock opens the way through the harbor too
+            key_name = "Surfshine Harbor Unlock" if wld == 0 else f"World {wld} Unlock"
+            decalburg.connect(reg, rule=lambda s, p=player, k=key_name: s.has(k, p))
+
+    if opts.level_unlock_mode == LevelUnlockMode.option_level_keys:
+        # Mario walks the map node by node, so a level is only reachable along a path of unlocked levels
+        def connect_level(source: str, target: str) -> None:
+            _, lname, wld = NODES[target]
+            src, dst = level_regions[NODES[source][0]], level_regions[NODES[target][0]]
+            key = f"Level Unlock: {lname}"
+            if target == "X00" or wld == 1:
+                src.connect(dst)
+            elif wld == 6:
+                src.connect(dst, rule=lambda s, p=player, r=int(opts.required_royal_stickers), k=key: has_royal_count(s, p, r) and s.has(k, p))
             else:
-                # Worlds 4 & 5 are across the sea in vanilla, require Surfshine Harbor Unlock OR direct World Map unlock (we set world map flags so World X Unlock directly opens W4-1 / W5-1 on the map!)
-                key_name = f"World {wld} Unlock"
-                decalburg.connect(reg, rule=lambda s, p=player, k=key_name: s.has(k, p))
-        else:  # level_keys
-            if wld == 1:
-                decalburg.connect(reg)
-            else:
-                key_name = f"Level Unlock: {lname}"
-                decalburg.connect(reg, rule=lambda s, p=player, k=key_name: s.has(k, p))
+                src.connect(dst, rule=lambda s, p=player, k=key: s.has(k, p))
+
+        for _, a, b in EDGES:
+            if b == SEA_NODE:
+                continue
+            a = "X00" if a == SEA_NODE else a  # any level across the sea opens the harbor and the sea by itself
+            connect_level(a, b)
+            connect_level(b, a)
 
     enabled_names: List[str] = []
     for loc_data in LOCATIONS:

@@ -59,13 +59,18 @@ Turn on every sanity option (all enabled by default) to randomize **1,671 locati
 Choose between **Defeat Bowser**, **Royal Sticker Hunt**, **Comet Piece Hunt**, **Sticker Museum Completion**, or **All Bosses + Bowser**, paired with **World Keys** (World 2–5 & Surfshine Harbor unlocks), **Level Keys** (33 individual stage unlocks), or **Open Worlds** (all worlds open from the start).
 
 ### Direct Album & Scrap Book delivery
-Received Battle Stickers and Thing Stickers are placed directly onto open grid slots in Mario's Sticker Album (automatically queuing if your pages are temporarily full until space opens up). Received Scraps go straight into your Scrap Book, Things register in your Thing inventory for Sling-a-Thing and museum donations, and Royal Stickers / HP-Up Hearts / Album Pages apply immediately in memory.
+Received Battle Stickers and Thing Stickers are placed directly onto open grid slots in Mario's Sticker Album (waiting, without holding up other items, until your pages have space). Received Scraps go straight into your Scrap Book, Things register in your Thing inventory for Sling-a-Thing and museum donations, and Royal Stickers / HP-Up Hearts / Album Pages apply immediately in memory.
 
 ### Traps, filler and DeathLink
 Filler grants Coins, Secret Door 3-Packs, and Battle Stickers (from Shiny/Flashy Jumps & Hammers to Megaflash stickers). Optional traps slip Worn-Out stickers or Spike Helmets into your album or pinch coins. With **DeathLink** enabled, crumpling to 0 HP takes out everyone linked — and vice versa.
 
 ### Offline resilience & per-slot sync
-Checks completed while temporarily disconnected are saved locally per multiworld seed/slot and sent automatically as soon as you reconnect.
+Checks completed after losing the connection are saved locally per multiworld seed/slot and sent automatically as soon as you reconnect. (Connect once after starting the game first: until then it doesn't know your seed.)
+
+What you've been given is recorded inside the save file itself, so quitting without saving or starting a new file never loses received items: they're given again.
+
+### Progression comes from the multiworld
+Boss Royal Stickers, Things, Scraps and HP-Up Hearts you pick up send their check, but the vanilla reward is taken back; only received ones count. The World Map only opens paths your unlock items allow, even if the story would open more. Coins and stickers found in levels stay yours.
 
 ---
 
@@ -119,7 +124,7 @@ The launcher installs the Archipelago-enabled Zakuro PC Remaster into your game 
 | `goal` | `defeat_bowser` | `defeat_bowser`: obtain `required_royal_stickers` and defeat Bowser in W6-3; `royal_sticker_hunt`: receive `required_royal_stickers` Royal Stickers; `comet_piece_hunt`: receive `required_comet_pieces` Comet Pieces from the pool; `sticker_museum`: donate all 96 Battle Stickers & 64 Things; `all_bosses`: defeat all 5 World Bosses and Bowser |
 | `required_royal_stickers` | `5` | Royal Stickers needed to unlock World 6 / complete `royal_sticker_hunt` (1–5) |
 | `required_comet_pieces` | `30` | Comet Pieces needed when `goal` is `comet_piece_hunt` (5–41) |
-| `level_unlock_mode` | `world_keys` | `world_keys`: World 1 & Decalburg open, receive Surfshine Harbor + World 2–5 Unlock items; `level_keys`: receive 33 individual stage unlock items; `open_worlds`: Worlds 1–5 & Surfshine Harbor open immediately |
+| `level_unlock_mode` | `world_keys` | `world_keys`: World 1 & Decalburg open, receive Surfshine Harbor + World 2–5 Unlock items; `level_keys`: receive 33 individual stage unlock items (a stage also needs the stages on the map path to it); `open_worlds`: Worlds 1–5 & Surfshine Harbor open immediately |
 | `toadsanity` | `true` | Rescued Toads, Wiggler Segments & Enigmansion Boos are checks (37) |
 | `doorsanity` | `true` | Opening Secret Doors with Secret Door stickers grants checks (36) |
 | `puzzlesanity` | `true` | Paperize scrap cut-out puzzles (44) & peeling Bowser Tapes (51) are checks |
