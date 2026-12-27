@@ -5,6 +5,8 @@ from ctypes import wintypes
 import math
 import os
 import queue
+import subprocess
+import sys
 import threading
 import tkinter as tk
 import traceback
@@ -26,6 +28,7 @@ STYLES = {
     "chrome": ("#23252B", "#23252B", "#868DA3", "#C6C9D1"),
 }
 user32 = ctypes.windll.user32
+FROZEN = getattr(sys, "frozen", False)
 
 # Proper 64-bit pointer-safe Win32 signatures so HWND > 0x7FFFFFFF never overflows!
 _LONG_PTR = ctypes.c_ssize_t
@@ -108,7 +111,8 @@ class App(tk.Tk):
         self.iconphoto(True, self.photos["icon"])
         self.cfg = L.load_config()
         self.status = L.status(self.cfg)
-        self.events, self.runner, self.new = queue.Queue(), None, ""
+        self.events, self.runner, self.new = queue.Queue(), None, None
+        self.updating, self.update_words = False, ""
         self.busy, self.progress, self.step, self.failed = False, 0.0, "Ready to build.", False
         self.note, self.note_bad = "", False
         ini = L.read_ini(self.cfg)
@@ -130,7 +134,9 @@ class App(tk.Tk):
         self.lift()
         self.after(50, self.focus_force)
         self.after(60, self.tick)
-        threading.Thread(target=lambda: self.events.put(("new", L.newer_release())), daemon=True).start()
+        self.check_update()
+        if FROZEN:
+            threading.Thread(target=L.remove_old_launcher, daemon=True).start()
 
     def frameless(self):
         """No title bar, but still a window of its own in the taskbar, with Windows 11 round corners."""
@@ -294,6 +300,10 @@ class App(tk.Tk):
         self.text(right + 8, 28, L.VERSION, 11, MUTED, tags=("drag",))
         if L.built(self.cfg) and not self.busy and self.page in ("ready", "rebuild"):
             self.button("gear", 844, 20, 28, 28, "⚙", "chrome", lambda: self.go("settings"), 14)
+        if not self.busy:
+            label = f"Update to {self.new['version']}" if self.new else "Check for updates"
+            self.update_label = self.button("update", 684, 20, 150, 28, self.update_words or label, "primary" if self.new else "chrome",
+                        self.update_launcher if self.new else lambda: self.check_update(True), 12, enabled=not self.updating)
         self.button("min", 877, 20, 28, 28, "—", "chrome", self.minimize, 12)
         self.button("close", 910, 20, 28, 28, "✕", "chrome", self.leave, 12)
         getattr(self, "page_" + self.page)()
@@ -519,8 +529,8 @@ class App(tk.Tk):
             "github",
             W - M - 8,
             119,
-            f"Version {self.new} is out  ↗" if self.new else "GitHub  ↗",
-            lambda: webbrowser.open(L.REPO + ("/releases/latest" if self.new else "")),
+            "What's new  ↗" if self.new else "GitHub  ↗",
+            lambda: webbrowser.open(L.REPO + (f"/releases/tag/v{self.new['version']}" if self.new else "")),
             "ne",
         )
         self.box(x, 148, W - M - x, 268, PANEL, LINE)
@@ -628,6 +638,8 @@ class App(tk.Tk):
             messagebox.showerror("Language", f"The game's settings couldn't be saved: {e}", parent=self)
 
     def start(self):
+        if self.updating:
+            return messagebox.showinfo("Update", "Wait for the update to finish first.", parent=self)
         self.go("build")
         self.busy, self.step, self.runner = True, "Getting ready", L.Runner()
         self.draw()
@@ -667,6 +679,34 @@ class App(tk.Tk):
             return self.say(f"The game couldn't be started: {e}", True)
         self.say(f"Connecting in-game as {slot}…" if slot else "Starting the game…")
 
+    def check_update(self, asked=False):
+        if asked:
+            self.updating, self.update_words = True, "Checking…"
+            self.draw()
+
+        def work():
+            try:
+                self.events.put(("new", L.newer_release(), "Up to date" if asked else ""))
+            except Exception:
+                self.events.put(("new", None, "Couldn't check" if asked else ""))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_launcher(self):
+        if not FROZEN:
+            return webbrowser.open(f"{L.REPO}/releases/tag/v{self.new['version']}")
+        self.updating, self.update_words = True, "Downloading…"
+        self.draw()
+
+        def work():
+            try:
+                L.install_update(self.new, lambda f: self.events.put(("updating", f"Downloading {f:.0%}")))
+                self.events.put(("updated", ""))
+            except Exception as e:
+                self.events.put(("updated", str(e) or type(e).__name__))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def leave(self):
         if self.busy:
             if not messagebox.askyesno("Quit", "The game is still being built. Stop and quit?", parent=self):
@@ -697,9 +737,22 @@ class App(tk.Tk):
                 )
                 self.progress = max(self.progress, start + size * data[1])
             elif kind == "new":
-                self.new = data[0]
-                if self.page == "ready" and self.new:
+                self.new, self.updating = data[0], False
+                self.update_words = "" if self.new else data[1]
+                if self.new or self.update_words:
                     self.draw()
+            elif kind == "updating":
+                if self.update_words != data[0]:
+                    self.update_words = data[0]
+                    self.c.itemconfig(self.update_label, text=data[0])
+            elif kind == "updated":
+                self.updating, self.update_words = False, ""
+                if data[0]:
+                    self.draw()
+                    messagebox.showerror("Update", f"The launcher couldn't be updated: {data[0]}", parent=self)
+                else:
+                    subprocess.Popen([sys.executable], env=L.clean_env())
+                    return self.destroy()
             elif kind == "done":
                 self.busy, self.failed = False, bool(data[0])
                 if self.failed:

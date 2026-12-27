@@ -22,9 +22,10 @@ import time
 import urllib.request
 from typing import Callable, Dict, Optional, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 REPO = "https://github.com/Boi-027/SPMSSArchipelago"
-LATEST_API = "https://api.github.com/repos/Boi-027/SPMSSArchipelago/releases/latest"
+RELEASES_API = "https://api.github.com/repos/Boi-027/SPMSSArchipelago/releases"  # /latest leaves out pre-releases
+LAUNCHER_ASSET = "SPMSS.AP.Launcher.exe"
 SOURCE_NAME = "Sticker Star Remaster 1.1"
 TESTED_TITLE_ID = "00040000000A5F00"
 NEEDED_GB = 2
@@ -530,15 +531,60 @@ def play(cfg: dict, server: str, slot: str, password: str) -> None:
     subprocess.Popen([zak, "--fullscreen", cfg["rom"]], cwd=cfg["home"], env=env)
 
 
-def newer_release() -> str:
+def newer_release() -> Optional[dict]:
+    """The newest release with a launcher that's newer than this one ({version, url, sha256}), None when up to date.
+    Raises OSError or ValueError when it can't be told."""
+    req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "SPMSS-AP-Launcher"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        releases = json.load(r)
+    nums = lambda v: [int(n) for n in re.findall(r"\d+", v)]
+    found = [
+        {"version": rel["tag_name"].lstrip("v"), "url": a["browser_download_url"], "sha256": (a.get("digest") or "").removeprefix("sha256:")}
+        for rel in releases if not rel["draft"]
+        for a in rel["assets"] if a["name"] == LAUNCHER_ASSET
+    ]
+    best = max(found, key=lambda f: nums(f["version"]), default=None)
+    return best if best and nums(best["version"]) > nums(VERSION) else None
+
+
+def install_update(update: dict, progress: Callable[[float], None], exe: str = sys.executable) -> None:
+    """Downloads the new launcher, checks it and puts it in this one's place. The game and apworld it bundles are
+    installed by the next Play."""
+    if not update["url"].startswith(REPO + "/releases/download/"):
+        raise RuntimeError("The update isn't from the project's releases.")
+    new, old = exe + ".new", exe + ".old"
     try:
-        req = urllib.request.Request(LATEST_API, headers={"User-Agent": "SPMSS-AP-Launcher"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            tag = json.load(r)["tag_name"].lstrip("v")
-        nums = lambda v: [int(n) for n in re.findall(r"\d+", v)]
-        return tag if nums(tag) > nums(VERSION) else ""
-    except Exception:
-        return ""
+        req = urllib.request.Request(update["url"], headers={"User-Agent": "SPMSS-AP-Launcher"})
+        with urllib.request.urlopen(req, timeout=30) as r, open(new, "wb") as f:
+            size, got = int(r.headers.get("Content-Length") or 0), 0
+            while chunk := r.read(1 << 18):
+                f.write(chunk)
+                got += len(chunk)
+                progress(got / size if size else 0.0)
+        if sha256(new) != update["sha256"]:
+            raise RuntimeError("The download is damaged. Try again.")
+        # Windows can't overwrite a running program, but it can rename it
+        os.replace(exe, old)
+        try:
+            os.replace(new, exe)
+        except OSError:
+            os.replace(old, exe)
+            raise
+    finally:
+        if os.path.exists(new):
+            os.remove(new)
+
+
+def remove_old_launcher() -> None:
+    """Clears what install_update left, once the launcher it replaced has closed."""
+    old = sys.executable + ".old"
+    for _ in range(20):
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+            return
+        except OSError:
+            time.sleep(0.5)
 
 
 def crash_log_path() -> str:

@@ -98,6 +98,8 @@ Boss Royal Stickers, Things, Scraps and HP-Up Hearts you pick up send their chec
 
 The launcher installs the Archipelago-enabled Zakuro PC Remaster into your game folder, puts `sticker_star.apworld` into Archipelago's `custom_worlds`, and places a template `Paper Mario Sticker Star.yaml` in your folder. Everything stays self-contained: delete the game folder to uninstall.
 
+**Updating:** the button at the top of the launcher checks for new versions. When it says **Update to …**, click it: the launcher downloads the new version, checks it and restarts. The game and apworld are updated the next time you press **Play**.
+
 ---
 
 ## Play
