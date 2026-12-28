@@ -22,7 +22,7 @@ import time
 import urllib.request
 from typing import Callable, Dict, Optional, Tuple
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 REPO = "https://github.com/Boi-027/SPMSSArchipelago"
 RELEASES_API = "https://api.github.com/repos/Boi-027/SPMSSArchipelago/releases"  # /latest leaves out pre-releases
 LAUNCHER_ASSET = "SPMSS.AP.Launcher.exe"
@@ -507,11 +507,23 @@ def sync_bundled_zakuro(cfg: dict) -> str:
     return find_zakuro(cfg)
 
 
+def sync_launcher(cfg: dict, exe: str = sys.executable) -> None:
+    """Keeps the launcher setup put in the game folder as new as this one: an older one puts its older game back."""
+    copy = os.path.join(cfg["home"], LAUNCHER_ASSET)
+    try:
+        if os.path.isfile(copy) and os.path.getmtime(copy) < os.path.getmtime(exe) and not os.path.samefile(copy, exe):
+            shutil.copy2(exe, copy)
+    except OSError:
+        pass
+
+
 def play(cfg: dict, server: str, slot: str, password: str) -> None:
     """Starts Zakuro with the player's ROM and connects the built-in in-game Archipelago client when slot is given.
     The password is passed in memory via environment variable only, never saved to disk."""
     apply_game_settings(cfg)
     install_apworld(cfg)
+    if getattr(sys, "frozen", False):
+        sync_launcher(cfg)
     zak = sync_bundled_zakuro(cfg)
     if not zak:
         raise OSError("zakuro.exe not found. Run Build first.")

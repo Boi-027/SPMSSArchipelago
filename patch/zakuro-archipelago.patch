@@ -35,8 +35,57 @@ index 52d0e69..2b14e60 100644
  pub mod star_map;
  pub mod sticker_star;
  
+diff --git a/crates/zakuro/src/games/star_map.rs b/crates/zakuro/src/games/star_map.rs
+index 567a4a9..442d898 100644
+--- a/crates/zakuro/src/games/star_map.rs
++++ b/crates/zakuro/src/games/star_map.rs
+@@ -469,10 +469,20 @@ pub fn flagged(system: &mut System, save: u32, flag: i32) -> bool {
+ }
+ 
+ /// the icons to show now: the live things the placement file knows, where they are now, and the room's exits.
+-/// What's been beaten, taken or used is gone; a comet piece already won stays, marked done
++/// What's been beaten, taken or used is gone; a comet piece already won stays, marked done. Open Archipelago checks
++/// are a group of their own, there before the game shows them too
+ pub fn icons(system: &mut System, map: &RoomMap, live: &[(String, [f32; 3])], save: u32) -> Vec<MapIcon> {
+     let mut icons = map.exits.clone();
+     let mut drawn = HashSet::new();
++    let open = super::archipelago::open_checks(&map.room);
++    let mut checks = HashSet::new();
++    let mut check_icon = |thing: &Placed, [x, height, depth]: [f32; 3]| {
++        let check = super::archipelago::placed_check(&open, &map.room, &thing.sort, thing.flag)?;
++        let height = if thing.sort.starts_with("BLOCK_") { height - 50.0 } else { height };
++        let name = check.name.split_once(" - ").map_or(check.name, |(_, name)| name).split(" (").next().unwrap_or_default();
++        // a thing's second model is the same check
++        Some(checks.insert(check.id).then(|| MapIcon { x, depth, height, group: 5, name: name.to_owned(), ..Default::default() }))
++    };
+     for (name, [x, height, depth]) in live {
+         if name == PAPERIZE_MARK && *height > PUT_AWAY && (*x, *depth) != (0.0, 0.0) {
+             // not on top of a block Paperize finds, that has its own icon
+@@ -485,6 +495,12 @@ pub fn icons(system: &mut System, map: &RoomMap, live: &[(String, [f32; 3])], sa
+         // a few enemies a room's script makes have only their type for a name
+         let made = || ["kira_kuribo", "heiho_run"].iter().any(|start| name.starts_with(start)).then(|| Placed { sort: if name.starts_with("kira") { "KURIBO_KIRA" } else { "HEIHO" }.to_owned(), fights: true, flag: -1, at: [0.0; 3] });
+         let Some(thing) = map.placed.get(name).cloned().or_else(made) else { continue };
++        if *height > PUT_AWAY {
++            if let Some(icon) = check_icon(&thing, [*x, *height, *depth]) {
++                icons.extend(icon);
++                continue;
++            }
++        }
+         let Some((group, kind, name_shown)) = shown_as(&thing) else { continue };
+         // some have a second model (a shadow, a part) under the same name
+         if *height < PUT_AWAY || !drawn.insert((name.as_str(), *x as i32, *depth as i32)) {
+@@ -499,6 +515,9 @@ pub fn icons(system: &mut System, map: &RoomMap, live: &[(String, [f32; 3])], sa
+         let height = if block { height - 50.0 } else { *height };
+         icons.push(MapIcon { x: *x, depth: *depth, height, group, kind, done, name: name_shown });
+     }
++    for thing in map.placed.values().filter(|thing| thing.at != [0.0; 3] && thing.at[1] > PUT_AWAY) {
++        icons.extend(check_icon(thing, thing.at).flatten());
++    }
+     icons
+ }
+ 
 diff --git a/crates/zakuro/src/games/sticker_star.rs b/crates/zakuro/src/games/sticker_star.rs
-index 018755e..7159574 100644
+index 018755e..d3b96b2 100644
 --- a/crates/zakuro/src/games/sticker_star.rs
 +++ b/crates/zakuro/src/games/sticker_star.rs
 @@ -30,6 +30,13 @@ pub const SAVE_SIZE: usize = 9904;
@@ -82,7 +131,23 @@ index 018755e..7159574 100644
  fn in_game(system: &mut System) -> bool {
      let area = area(system);
      let max = word(system, MAX_HP);
-@@ -440,7 +451,7 @@ const REMASTER: &[Choice] = &[
+@@ -335,13 +346,14 @@ const REMASTER: &[Choice] = &[
+         label: "Mini map",
+         note: "A map in the top right corner while exploring: the room's floor, the path you've walked, you and icons for what's in the room. It hides in battles, menus and on the world map. On a controller, flick the right stick: up shows or hides it, down opens its icon list, left / right zoom. On a keyboard, M shows or hides it and N opens the icon list.",
+         choices: &["Off", "On"],
+-        default: 0,
++        default: 1,
+     },
+     Choice { key: "map_enemies", label: "Show enemies", note: "Enemies where they are right now; beaten ones are gone.", choices: &["Off", "On"], default: 1 },
+     Choice { key: "map_secrets", label: "Show secrets (spoilers)", note: "HP-Up Hearts, hidden blocks, blocks only Paperize finds, and Luigi.", choices: &["Off", "On"], default: 1 },
+     Choice { key: "map_items", label: "Show collectibles", note: "Comet Pieces, Things, scraps, ? Blocks not hit yet, stickers and hearts still lying in the room.", choices: &["Off", "On"], default: 1 },
+     Choice { key: "map_places", label: "Show places", note: "Save Blocks, Heart Blocks, exits, pipes, doors, Toads and signs.", choices: &["Off", "On"], default: 1 },
+     Choice { key: "map_coins", label: "Show coins", note: "Small dots for coins lying in the room.", choices: &["Off", "On"], default: 0 },
++    Choice { key: "map_checks", label: "Show Archipelago checks", note: "The checks still to do in this room, with the Archipelago logo. The line under the map counts the level's; some (bosses, rescues, Secret Doors) have no icon.", choices: &["Off", "On"], default: 1 },
+     Choice { key: "map_zoom", label: "Zoom", note: "Whole room, or closer in around you.", choices: &["Whole room", "2x", "3x", "4x"], default: 0 },
+     Choice { key: "map_opacity", label: "Opacity", note: "How see-through the map is.", choices: &["100%", "85%", "70%", "50%"], default: 1 },
+     Choice { key: "map_debug", label: "Debug readout", note: "Shows what the map read, in the bottom left corner: which Zakuro this is, the room, where Mario is, and whether the room's shape and the icon pictures were found.", choices: &["Off", "On"], default: 0 },
+@@ -440,7 +452,7 @@ const REMASTER: &[Choice] = &[
      Choice {
          key: "skip_intro",
          label: "Skip the intro",
@@ -91,7 +156,16 @@ index 018755e..7159574 100644
          choices: &["Off", "On"],
          default: 0,
      },
-@@ -569,6 +580,11 @@ impl Clock {
+@@ -450,7 +462,7 @@ const REMASTER: &[Choice] = &[
+ const SECTIONS: &[Section] = &[
+     Section { title: "Battle", note: "Blocking, targets, running away, difficulty, speed and boss retries.", keys: &["block", "block_cue", "target", "enemy_hp", "run_mash", "hard", "battle_speed", "slowmo", "boss_checkpoint"] },
+     Section { title: "Rewards and stickers", note: "What a win gives you, and how stickers come back.", keys: &["rewards", "heal", "levels", "drops", "basics", "refund"] },
+-    Section { title: "Mini map", note: "The live map while exploring, and what it shows.", keys: &["minimap", "map_zoom", "map_size", "map_opacity", "map_enemies", "map_items", "map_places", "map_secrets", "map_coins", "map_debug"] },
++    Section { title: "Mini map", note: "The live map while exploring, and what it shows.", keys: &["minimap", "map_zoom", "map_size", "map_opacity", "map_checks", "map_enemies", "map_items", "map_places", "map_secrets", "map_coins", "map_debug"] },
+     Section { title: "Screen and controls", note: "The one-screen layout, the album, rumble and this menu.", keys: &["hud", "album_peek", "rumble", "start_speed", "menu_pause"] },
+     Section { title: "Saves and new game", note: "Autosaves, backups, and skipping the intro.", keys: &["autosave", "backups", "skip_intro"] },
+     Section { title: "Mods and randomizer", note: "Texture packs and other mods you installed, and the sticker shuffle.", keys: &["mod_ttyd", "mod_icons", "mod_music", "mod_boss", "mod_dialogue", "mod_intro", "rando", "rando_seed"] },
+@@ -569,6 +581,11 @@ impl Clock {
      }
  }
  
@@ -103,7 +177,7 @@ index 018755e..7159574 100644
  fn tick(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
      // everyone starts at level 1 (the Progress tab showed 0 before the first level-up)
      if remaster.stats.get("level", 0) == 0 {
-@@ -643,8 +659,6 @@ fn tick(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+@@ -643,8 +660,6 @@ fn tick(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
      clock.lap("keep_hold");
      keep_basics(remaster, system, facts);
      clock.lap("keep_basics");
@@ -112,7 +186,7 @@ index 018755e..7159574 100644
      clock.done(remaster.frame);
      let pending = remaster.stats.get("pending_win", 0);
      if pending != 0 && facts.battle_done {
-@@ -1184,33 +1198,37 @@ pub fn skipped_intro(mut save: Vec<u8>) -> Vec<u8> {
+@@ -1184,33 +1199,37 @@ pub fn skipped_intro(mut save: Vec<u8>) -> Vec<u8> {
      save
  }
  
@@ -160,7 +234,7 @@ index 018755e..7159574 100644
      let _ = remaster.back_up_saves();
      let file = saves.join(format!("pm4_{slot}.bin"));
      match std::fs::create_dir_all(&saves).and_then(|()| std::fs::write(&file, skipped_intro(save))) {
-@@ -1830,7 +1848,7 @@ fn run_follows_mash(remaster: &mut Remaster, system: &mut System) {
+@@ -1830,7 +1849,7 @@ fn run_follows_mash(remaster: &mut Remaster, system: &mut System) {
  }
  
  /// has the recompiled game look at its code again, so what Zakuro changed runs in the interpreter
@@ -169,7 +243,27 @@ index 018755e..7159574 100644
      if let Some(library) = system.recompiled.as_mut() {
          if library.checks_itself() {
              let stale = library.check(&mut system.memory);
-@@ -3192,6 +3210,7 @@ pub static PROFILE: Profile = Profile {
+@@ -2933,7 +2952,10 @@ fn minimap(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+         remaster.scratch.insert("minimap_shown", 1);
+         // the way he last walked: from where he was a couple of steps back
+         let facing = trail.1.len().checked_sub(3).map(|back| trail.1[back]).map(|[bx, bd]| [x - bx, depth - bd]).filter(|[dx, dd]| dx.hypot(*dd) > 4.0);
+-        let groups = ["map_enemies", "map_secrets", "map_items", "map_places", "map_coins"].map(|key| remaster.value(key) != 0);
++        let groups = ["map_enemies", "map_secrets", "map_items", "map_places", "map_coins", "map_checks"].map(|key| remaster.value(key) != 0);
++        let here = icons.iter().filter(|icon| icon.group == 5).count();
++        let left = super::archipelago::open_checks(&room).len();
++        let note = if groups[5] && left > 0 { format!("Checks: {here} on this map, {left} left in the level") } else { String::new() };
+         let view = crate::qol::remaster::MinimapView {
+             trail: trail.1.clone(),
+             mario: [x, depth],
+@@ -2950,6 +2972,7 @@ fn minimap(remaster: &mut Remaster, system: &mut System, facts: &Facts) {
+                 (left >= 0 && top >= 0).then(|| [left as f32 / 1000.0, top as f32 / 1000.0])
+             },
+             debug: remaster.value("map_debug") != 0,
++            note,
+             room,
+             pictures: remaster.mods_dir().map(|dir| dir.join("minimap-icons")),
+         };
+@@ -3192,6 +3215,7 @@ pub static PROFILE: Profile = Profile {
      place,
      talking: Some(talking),
      tick,
@@ -177,7 +271,7 @@ index 018755e..7159574 100644
      input,
      journal: JOURNAL,
      packs: &[("mod_ttyd", "ttyd"), ("mod_music", "ttyd-music"), ("mod_boss", "boss-defense"), ("mod_dialogue", "skippable-dialogue"), ("mod_intro", "skip-intro")],
-@@ -3255,6 +3274,16 @@ fn hash_text(text: &str) -> i64 {
+@@ -3255,6 +3279,16 @@ fn hash_text(text: &str) -> i64 {
  mod tests {
      use super::*;
  
@@ -366,7 +460,7 @@ index ea7e72b..c3f0461 100644
              let own = program_id.is_some_and(|id| settings.has_own(id));
              actions.extend(menus.settings(ui.ctx(), settings, own));
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index 70e9ce0..1c86f22 100644
+index 70e9ce0..8feab34 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -251,6 +251,10 @@ impl Menus {
@@ -433,7 +527,72 @@ index 70e9ce0..1c86f22 100644
                  if wide(ui, "Multiplayer") {
                      self.multiplayer_open = true;
                  }
-@@ -1919,7 +1939,12 @@ pub fn minimap_picture(map: &crate::qol::remaster::MinimapView, legend: bool, si
+@@ -1532,15 +1552,16 @@ mod tests {
+ }
+ 
+ /// the options the mini map's icon list changes, its groups' in MAP_GROUPS order
+-const MAP_GROUP_KEYS: [&str; 5] = ["map_enemies", "map_secrets", "map_items", "map_places", "map_coins"];
++const MAP_GROUP_KEYS: [&str; 6] = ["map_enemies", "map_secrets", "map_items", "map_places", "map_coins", "map_checks"];
+ 
+ /// each group's kinds (MapIcon.kind): the name a tooltip gives it, and its picture in <mods>/minimap-icons
+-const MAP_KINDS: [&[(&str, &str)]; 5] = [
++const MAP_KINDS: [&[(&str, &str)]; 6] = [
+     &[("Enemy", "enemy")],
+     &[("HP-Up Heart", "hp_up"), ("Hidden block", "hidden_block"), ("Block only Paperize finds", "secret_door"), ("Luigi", "luigi")],
+     &[("Comet Piece", "comet_piece"), ("Thing", "thing"), ("Scrap", "scrap"), ("? Block", "question_block"), ("Sticker", "sticker"), ("Star", "star"), ("Heart", "heart"), ("Paperize spot", "secret_door")],
+     &[("Save Block", "save_block"), ("Heart Block", "heart_block"), ("Exit", "exit"), ("Pipe", "pipe"), ("Door", "door"), ("Toad", "toad"), ("Sign", "sign"), ("Switch", "switch")],
+     &[("Coin", "coin")],
++    &[("Check", "check")],
+ ];
+ 
+ /// the kinds that are worth a pip on the map's edge when they're off it (zoomed in)
+@@ -1550,6 +1571,7 @@ fn map_pinned(icon: &crate::qol::remaster::MapIcon) -> bool {
+         1 => matches!(icon.kind, 0 | 3),
+         2 => icon.kind <= 2 && !icon.done,
+         3 => matches!(icon.kind, 0 | 2 | 3),
++        5 => true,
+         _ => false,
+     }
+ }
+@@ -1588,6 +1610,7 @@ fn map_shape(painter: &egui::Painter, at: egui::Pos2, size: f32, group: u8, fade
+ 
+ /// the mini map's own pictures (tools/make_map_icons.py draws them)
+ const MAP_PICTURES: &[(&str, &[u8])] = &[
++    ("check", include_bytes!("games/map_icons/check.png")),
+     ("coin", include_bytes!("games/map_icons/coin.png")),
+     ("comet_piece", include_bytes!("games/map_icons/comet_piece.png")),
+     ("door", include_bytes!("games/map_icons/door.png")),
+@@ -1789,6 +1812,7 @@ fn draw_minimap(ctx: &egui::Context, map: &crate::qol::remaster::MinimapView, le
+         (3, 5..) => 1,
+         (3, _) | (2, 3..) => 2,
+         (0, _) => 3,
++        (5, _) => 5,
+         _ => 4,
+     });
+     for icon in shown {
+@@ -1856,11 +1880,20 @@ fn draw_minimap(ctx: &egui::Context, map: &crate::qol::remaster::MinimapView, le
+         border.rect_stroke(place, 4.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside);
+         border.galley(place.min + Vec2::splat(4.0), text, Color32::WHITE);
+     }
++    let mut below = frame.bottom() + rect.height() * 0.015;
++    if !map.note.is_empty() {
++        let text = border.layout_no_wrap(map.note.clone(), egui::FontId::proportional((rect.height() * 0.018).max(12.0)), Color32::WHITE);
++        // under the map's right end, so a narrow map's line stays in the window
++        let left = (frame.right() - text.size().x - 6.0).max(rect.left() + 6.0);
++        let place = egui::Rect::from_min_size(egui::pos2(left, below), text.size()).expand(4.0);
++        border.rect_filled(place, 4.0, Color32::from_rgba_unmultiplied(15, 22, 40, 205));
++        border.galley(place.min + Vec2::splat(4.0), text, Color32::WHITE);
++        below = place.bottom() + 4.0;
++    }
+     if !legend {
+         return changes;
+     }
+     // the icon list: each group's look and an on/off box, the zoom, opacity and size, clickable with the mouse
+-    let below = frame.bottom() + rect.height() * 0.015;
+     let legend_wide = side.max(230.0);
+     let legend_at = if below + rect.height() * 0.4 > rect.bottom() { egui::pos2(frame.left() - legend_wide * 1.05, frame.top()) } else { egui::pos2(frame.left(), below) };
+     egui::Area::new(egui::Id::new("minimap_legend"))
+@@ -1919,7 +1952,12 @@ pub fn minimap_picture(map: &crate::qol::remaster::MinimapView, legend: bool, si
  }
  
  /// something egui draws, as a picture, w/o a window (slow, for checking it looks right)
@@ -447,7 +606,7 @@ index 70e9ce0..1c86f22 100644
      let ctx = egui::Context::default();
      let mut textures: std::collections::HashMap<egui::TextureId, egui::ColorImage> = std::collections::HashMap::new();
      let mut meshes = Vec::new();
-@@ -1959,7 +1984,13 @@ pub fn picture((wide, high): (usize, usize), to: &Path, mut draw: impl FnMut(&eg
+@@ -1959,7 +1997,13 @@ pub fn picture((wide, high): (usize, usize), to: &Path, mut draw: impl FnMut(&eg
          }
          println!("{}: drawn in {:.3} ms a frame", to.display(), started.elapsed().as_secs_f64() * 10.0);
      }
@@ -462,6 +621,15 @@ index 70e9ce0..1c86f22 100644
      for primitive in &meshes {
          let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else { continue };
          let texture = &textures[&mesh.texture_id];
+@@ -2020,7 +2064,7 @@ mod map_picture_test {
+             facing: Some([-1.0, 0.0]),
+             icons: placed_icons(&known),
+             floor: known.floor,
+-            groups: [true; 5],
++            groups: [true; 6],
+             zoom: number(6),
+             opacity: 0.85,
+             size: 0.36,
 diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
 index 59df7e9..5744a0d 100644
 --- a/crates/zakuro/src/pad_panel.rs
@@ -476,7 +644,7 @@ index 59df7e9..5744a0d 100644
      Touch(usize),
  }
 diff --git a/crates/zakuro/src/qol/remaster.rs b/crates/zakuro/src/qol/remaster.rs
-index 34cc5d7..d24a91b 100644
+index 34cc5d7..67119a3 100644
 --- a/crates/zakuro/src/qol/remaster.rs
 +++ b/crates/zakuro/src/qol/remaster.rs
 @@ -38,6 +38,8 @@ pub struct Profile {
@@ -488,7 +656,34 @@ index 34cc5d7..d24a91b 100644
      /// the player's buttons and touch, changed as the remaster needs before the game sees them
      pub input: fn(&mut Remaster, &mut zakuro_core::services::hid::InputState),
      /// the Journal tab: headings and hints, each a (title, short answer, longer note), a "" answer makes a heading
-@@ -478,6 +480,7 @@ impl Remaster {
+@@ -191,7 +193,7 @@ pub struct EnemyHp {
+ }
+ 
+ /// the icon groups a mini map can show, each turned on and off on its own
+-pub const MAP_GROUPS: [&str; 5] = ["Enemies", "Secrets", "Collectibles", "Places", "Coins"];
++pub const MAP_GROUPS: [&str; 6] = ["Enemies", "Secrets", "Collectibles", "Places", "Coins", "Archipelago checks"];
+ 
+ /// a thing on a mini map: where it is (x, depth, height), its group (MAP_GROUPS) and its kind within it
+ #[derive(Clone, Debug, Default, PartialEq)]
+@@ -228,7 +230,7 @@ pub struct MinimapView {
+     pub floor: std::sync::Arc<Vec<FloorBand>>,
+     pub icons: Vec<MapIcon>,
+     /// MAP_GROUPS shown
+-    pub groups: [bool; 5],
++    pub groups: [bool; 6],
+     /// 1 the whole room, more is closer in around Mario
+     pub zoom: f32,
+     /// 0 to 1
+@@ -239,6 +241,8 @@ pub struct MinimapView {
+     pub at: Option<[f32; 2]>,
+     /// its debug readout's on
+     pub debug: bool,
++    /// a line under the map (none: empty)
++    pub note: String,
+     /// the room's name, for the legend
+     pub room: String,
+     /// the folder of the player's own icon pictures (<mods>/minimap-icons), if there's one
+@@ -478,6 +482,7 @@ impl Remaster {
                  }
              }
          }

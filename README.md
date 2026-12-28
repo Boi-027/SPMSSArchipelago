@@ -113,7 +113,7 @@ The launcher installs the Archipelago-enabled Zakuro PC Remaster into your game 
 | `T` | Open in-game Archipelago chat (Enter sends, Esc closes, `!hint` supported) |
 | `Esc` | Pause menu (includes the **Archipelago** connection, room log & check tracker window) |
 | `F2` | Sticker Star Remaster controller/keyboard overlay (QoL options, Archipelago window, mini-map & progress) |
-| `M` / `N` | Toggle in-game room mini-map / mini-map icon legend |
+| `M` / `N` | Show or hide the room mini-map (on by default) / its icon legend. Checks still to do in the room wear the Archipelago logo, and the line under the map counts those left in the level |
 | `Tab` | Hold to fast-forward |
 | `F11` | Toggle fullscreen |
 
@@ -178,7 +178,7 @@ python launcher/build_launcher.py
 ```
 
 To compile `zakuro.exe` with the built-in Archipelago client from scratch:
-1. Clone [Zakuro `v0.2.33`](https://github.com/fearkov/zakuro) and apply the Sticker Star Remaster patch + `patch/zakuro-archipelago.patch`, and copy `ap_data.rs`, `archipelago.rs` and `ap_logo.blz` from `patch` into `crates/zakuro/src/games` (or let `patch/build_zakuro.ps1` do all of it).
+1. Clone [Zakuro `v0.2.33`](https://github.com/fearkov/zakuro) and apply the Sticker Star Remaster patch + `patch/zakuro-archipelago.patch`, and copy `ap_data.rs`, `archipelago.rs` and `ap_logo.blz` from `patch` into `crates/zakuro/src/games`, and `map_check.png` into its `map_icons` as `check.png` (or let `patch/build_zakuro.ps1` do all of it).
 2. Run `cargo build --release -p zakuro` and place `target/release/zakuro.exe` in the repository root before running `python launcher/build_launcher.py`.
 
 | Folder | What's in it |

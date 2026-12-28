@@ -16,7 +16,7 @@ use tungstenite::Message;
 use zakuro_core::System;
 
 use super::ap_data::{
-    ApItem, ApItemKind, Trigger, AP_ITEMS, AP_LOCATIONS, ARRIVAL_FLAGS, FLAG_MUSEUM_ALL, FLAG_MUSEUM_BTL, FLAG_MUSEUM_THG,
+    ApItem, ApItemKind, ApLoc, Trigger, AP_ITEMS, AP_LOCATIONS, ARRIVAL_FLAGS, FLAG_MUSEUM_ALL, FLAG_MUSEUM_BTL, FLAG_MUSEUM_THG,
     FLAG_PARADE_SEEN, HEARTS, KEY_STICKERS, MAP_EDGES, MAP_NODES, ROYAL_GFLAGS, SCRAP_ROOMS, THINGS_INFO,
 };
 use super::sticker_star::{base as find_save_base, code_recheck, ALBUM, SAVE_SIZE};
@@ -346,6 +346,34 @@ fn save_prefs(server: &str, slot: &str) {
 
 fn item_by_code(code: i64) -> Option<&'static ApItem> {
     AP_ITEMS.binary_search_by_key(&code, |it| it.code).ok().map(|idx| &AP_ITEMS[idx])
+}
+
+/// the level a room is part of, as the checks name it
+fn level_of(room: &str) -> String {
+    let level = room.split('_').take(2).collect::<Vec<_>>().join("_").to_ascii_lowercase();
+    if matches!(level.as_str(), "mac_m" | "mac_mb" | "mac_mr") { "mac_1".to_owned() } else { level }
+}
+
+/// the checks still open in a room's level, for the mini map
+pub fn open_checks(room: &str) -> Vec<&'static ApLoc> {
+    let level = level_of(room);
+    let ap = global().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    AP_LOCATIONS.iter().filter(|loc| loc.level == level && ap.missing_locations.contains(&loc.id)).collect()
+}
+
+/// the check a thing placed in a room is, by its flag; Things and Luigi have none, so by their room and type
+pub fn placed_check(open: &[&'static ApLoc], room: &str, sort: &str, flag: i32) -> Option<&'static ApLoc> {
+    open.iter().copied().find(|loc| match loc.trigger {
+        Trigger::GFlag([_]) if sort == "LUIGI_P" => loc.name.contains("Peel Luigi") && loc.name.contains(&format!("({room})")),
+        Trigger::GFlag(bits) | Trigger::AFlag(_, bits) => bits.iter().any(|&bit| i32::from(bit) == flag),
+        Trigger::ThingBit(_, at) => {
+            let plain = |name: &str| name.to_ascii_lowercase().replace([' ', '_', '-'], "");
+            let thing = plain(loc.name.split_once("Thing: ").map_or("", |(_, name)| name));
+            let one = AP_LOCATIONS.iter().filter(|other| matches!(other.trigger, Trigger::ThingBit(_, room) if room == at)).count() == 1;
+            room.starts_with(at)
+                && sort.strip_prefix("REAL_").is_some_and(|kind| one || thing.starts_with(&if kind == "FRIDGE" { "refrigerator".to_owned() } else { plain(kind) }))
+        }
+    })
 }
 
 fn loc_name_by_id(id: i64) -> &'static str {
@@ -766,11 +794,7 @@ impl ApManager {
 
     fn scan_locations(&mut self, system: &mut System, base: u32, save: &mut [u8], granted: &[(ApItemKind, i32)]) -> Vec<i64> {
         let mp = read_cstr(save, OFF_MAP, 16).to_ascii_lowercase();
-        let raw_lvl = mp.split('_').take(2).collect::<Vec<_>>().join("_");
-        let cur_lvl = match raw_lvl.as_str() {
-            "mac_m" | "mac_mb" | "mac_mr" => "mac_1",
-            other => other,
-        };
+        let cur_lvl = level_of(&mp);
 
         let is_granted = |bit: u8| granted.contains(&(ApItemKind::Thing, i32::from(bit)));
         for loc in &AP_LOCATIONS {
@@ -1064,11 +1088,7 @@ impl ApManager {
                         .iter()
                         .filter(|ni| item_by_code(ni.item).is_some_and(|it| it.kind == ApItemKind::Thing))
                         .count();
-                    let lvl_prefix = current_map.split('_').take(2).collect::<Vec<_>>().join("_").to_ascii_lowercase();
-                    let (ldone, ltot) = self.level_counts(match lvl_prefix.as_str() {
-                        "mac_m" | "mac_mb" | "mac_mr" => "mac_1",
-                        s => s,
-                    });
+                    let (ldone, ltot) = self.level_counts(&level_of(current_map));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("Total Checks: {done}/{total}")).color(Color32::from_rgb(114, 190, 156)).strong());
                         ui.separator();
@@ -1135,6 +1155,50 @@ pub fn global() -> &'static Mutex<ApManager> {
 // WEBSOCKET BACKGROUND WORKER (ws:// & wss:// auto-fallback)
 // =============================================================================
 
+/// what the server calls each game's items and locations
+#[derive(Default)]
+struct Names {
+    /// each slot's game
+    games: HashMap<i64, String>,
+    items: HashMap<String, HashMap<i64, String>>,
+    locations: HashMap<String, HashMap<i64, String>>,
+}
+
+impl Names {
+    /// keeps a DataPackage packet's names
+    fn learn(&mut self, packet: &Value) {
+        let Some(games) = packet.pointer("/data/games").and_then(Value::as_object) else { return };
+        for (game, data) in games {
+            let by_id = |key: &str| {
+                let names = data.get(key).and_then(Value::as_object);
+                names.into_iter().flatten().filter_map(|(name, id)| Some((id.as_i64()?, name.clone()))).collect()
+            };
+            self.items.insert(game.clone(), by_id("item_name_to_id"));
+            self.locations.insert(game.clone(), by_id("location_name_to_id"));
+        }
+    }
+
+    /// the same id is something else in another game, so it's looked up in the one that player's in
+    fn item(&self, player: i64, id: i64) -> String {
+        let game = self.games.get(&player).map_or("", String::as_str);
+        let ours = item_by_code(id).filter(|_| game == GAME_NAME).map(|item| item.name.to_owned());
+        ours.or_else(|| Self::known(&self.items, game, id)).unwrap_or_else(|| "an item".to_owned())
+    }
+
+    fn location(&self, player: i64, id: i64) -> String {
+        let game = self.games.get(&player).map_or("", String::as_str);
+        if game == GAME_NAME && id > 0 {
+            return loc_name_by_id(id).to_owned();
+        }
+        Self::known(&self.locations, game, id).unwrap_or_else(|| "somewhere".to_owned())
+    }
+
+    /// "Archipelago" has the names every game shares ("Cheat Console", "Server")
+    fn known(names: &HashMap<String, HashMap<i64, String>>, game: &str, id: i64) -> Option<String> {
+        [game, "Archipelago"].iter().find_map(|game| names.get(*game)?.get(&id)).cloned()
+    }
+}
+
 fn ws_worker(server: String, slot: String, password: String, rx_out: Receiver<WsOut>, tx_in: Sender<WsIn>) {
     let clean = server
         .trim()
@@ -1181,6 +1245,7 @@ fn ws_worker(server: String, slot: String, password: String, rx_out: Receiver<Ws
     };
 
     let mut players: HashMap<i64, String> = HashMap::new();
+    let mut names = Names::default();
     let mut seed_name = String::new();
     let mut my_slot = 0i64;
     let mut death_link_on = false;
@@ -1244,6 +1309,19 @@ fn ws_worker(server: String, slot: String, password: String, rx_out: Receiver<Ws
                                         players.insert(id, alias.to_owned());
                                     }
                                 }
+                            }
+                            names.games = pkt
+                                .get("slot_info")
+                                .and_then(Value::as_object)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|(id, info)| Some((id.parse().ok()?, info.get("game")?.as_str()?.to_owned())))
+                                .collect();
+                            // one game at a time: all of a big room's in one message can be too long
+                            let games: BTreeSet<&str> = names.games.values().map(String::as_str).chain(["Archipelago"]).collect();
+                            for game in games.into_iter().filter(|&game| game != GAME_NAME) {
+                                let ask = json!([{ "cmd": "GetDataPackage", "games": [game] }]);
+                                let _ = ws.send(Message::Text(ask.to_string().into()));
                             }
                             let mut slot_data = HashMap::new();
                             if let Some(sd) = pkt.get("slot_data").and_then(Value::as_object) {
@@ -1317,9 +1395,10 @@ fn ws_worker(server: String, slot: String, password: String, rx_out: Receiver<Ws
                                 }
                             }
                         }
+                        "DataPackage" => names.learn(&pkt),
                         "PrintJSON" => {
                             if let Some(data) = pkt.get("data").and_then(Value::as_array) {
-                                let spans = format_print_json(data, my_slot, &players);
+                                let spans = format_print_json(data, my_slot, &players, &names);
                                 if !spans.is_empty() {
                                     let _ = tx_in.send(WsIn::Feed(spans));
                                 }
@@ -1365,7 +1444,7 @@ fn ws_worker(server: String, slot: String, password: String, rx_out: Receiver<Ws
     }
 }
 
-fn format_print_json(parts: &[Value], my_slot: i64, players: &HashMap<i64, String>) -> Vec<FeedSpan> {
+fn format_print_json(parts: &[Value], my_slot: i64, players: &HashMap<i64, String>, names: &Names) -> Vec<FeedSpan> {
     let mut out = Vec::new();
     for part in parts {
         let ptype = part.get("type").and_then(Value::as_str).unwrap_or("text");
@@ -1384,7 +1463,7 @@ fn format_print_json(parts: &[Value], my_slot: i64, players: &HashMap<i64, Strin
             "item_id" => {
                 let code = raw_text.parse::<i64>().unwrap_or(0);
                 let flags = part.get("flags").and_then(Value::as_u64).unwrap_or(0);
-                let name = item_by_code(code).map_or_else(|| raw_text.to_owned(), |it| it.name.to_owned());
+                let name = names.item(part.get("player").and_then(Value::as_i64).unwrap_or(0), code);
                 let col = if flags & 1 != 0 {
                     Color32::from_rgb(190, 155, 255) // Progression plum
                 } else if flags & 2 != 0 {
@@ -1399,8 +1478,7 @@ fn format_print_json(parts: &[Value], my_slot: i64, players: &HashMap<i64, Strin
             "location_id" => {
                 let lid = raw_text.parse::<i64>().unwrap_or(0);
                 let p = part.get("player").and_then(Value::as_i64).unwrap_or(0);
-                let name = if p == my_slot { loc_name_by_id(lid).to_owned() } else { raw_text.to_owned() };
-                (name, Color32::from_rgb(114, 210, 156)) // Location green
+                (names.location(p, lid), Color32::from_rgb(114, 210, 156)) // Location green
             }
             _ => (raw_text.to_owned(), Color32::from_rgb(235, 237, 242)),
         };
@@ -2112,6 +2190,36 @@ mod tests {
             assert!(spot_check(&checks, room, spot).is_some(), "{room} {spot}");
         }
         assert_eq!(spot_check(&checks, "tst_71", "item_01"), None);
+    }
+
+    #[test]
+    fn chat_names_items_by_their_players_game() {
+        let mut names = Names::default();
+        names.games = HashMap::from([(1, GAME_NAME.to_owned()), (2, "Other".to_owned())]);
+        // the other game uses one of our ids for something else
+        let game = json!({ "item_name_to_id": { "Hookshot": 77450006 }, "location_name_to_id": { "Well": 5 } });
+        names.learn(&json!({ "cmd": "DataPackage", "data": { "games": { "Other": game } } }));
+        let said = |parts: Value| format_print_json(parts.as_array().unwrap(), 1, &HashMap::new(), &names).into_iter().map(|span| span.text).collect::<String>();
+        let line = json!([{ "text": "sent " }, { "type": "item_id", "text": "77450006", "player": 2 }, { "text": " at " }, { "type": "location_id", "text": "5", "player": 2 }]);
+        assert_eq!(said(line), "sent Hookshot at Well");
+        assert_eq!(said(json!([{ "type": "item_id", "text": "77450006", "player": 1 }])), "Comet Piece");
+        assert_eq!(said(json!([{ "type": "item_id", "text": "99", "player": 2 }])), "an item");
+    }
+
+    #[test]
+    fn placed_things_are_known_as_checks() {
+        let check = |room: &str, sort: &str, flag: i32| {
+            let level = level_of(room);
+            let open: Vec<&ApLoc> = AP_LOCATIONS.iter().filter(|loc| loc.level == level).collect();
+            placed_check(&open, room, sort, flag).map(|loc| loc.name)
+        };
+        assert_eq!(check("w2_sab_05", "SL_HAMMER", 10357), Some("W2-1 Drybake Desert - Peel Hammer (w2_sab_05 sln_01)"));
+        for (sort, name) in [("REAL_FRIDGE", "Refrigerator"), ("REAL_OVEN", "Oven"), ("REAL_CAKE", "Cake")] {
+            assert!(check("w4_yak_05_after", sort, -1).is_some_and(|check| check.ends_with(name)), "{sort}");
+        }
+        assert!(check("w3_tre_01", "REAL_BOOM_BOX", -1).is_some_and(|check| check.ends_with("Boombox")));
+        assert!(check("iwa_2_08", "LUIGI_P", -1).is_some_and(|check| check.contains("Peel Luigi")));
+        assert_eq!(check("w2_sab_05", "KURIBOO", -1), None);
     }
 
     #[test]

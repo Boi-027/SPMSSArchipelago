@@ -49,4 +49,17 @@ with tempfile.TemporaryDirectory() as d:
     seen = []
     L.install_update(update, seen.append, exe)
     assert read(exe) == DATA and read(exe + ".old") == b"old" and seen[-1] == 1.0
+
+with tempfile.TemporaryDirectory() as d:
+    home = os.path.join(d, "game")
+    os.mkdir(home)
+    mine, copy = os.path.join(d, "mine.exe"), os.path.join(home, L.LAUNCHER_ASSET)
+    for path, body, age in ((mine, b"mine", 2000), (copy, b"copy", 1000)):
+        open(path, "wb").write(body)
+        os.utime(path, (age, age))
+    L.sync_launcher({"home": home}, mine)
+    assert read(copy) == b"mine"
+    open(copy, "wb").write(b"newer")
+    L.sync_launcher({"home": home}, mine)
+    assert read(copy) == b"newer"
 print("ALL LAUNCHER TESTS PASSED!")
