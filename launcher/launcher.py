@@ -22,7 +22,7 @@ import time
 import urllib.request
 from typing import Callable, Dict, Optional, Tuple
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 REPO = "https://github.com/Boi-027/SPMSSArchipelago"
 RELEASES_API = "https://api.github.com/repos/Boi-027/SPMSSArchipelago/releases"  # /latest leaves out pre-releases
 LAUNCHER_ASSET = "SPMSS.AP.Launcher.exe"
@@ -529,6 +529,7 @@ def play(cfg: dict, server: str, slot: str, password: str) -> None:
         raise OSError("zakuro.exe not found. Run Build first.")
 
     env = clean_env()
+    env["SPMSS_AP_VERSION"] = VERSION
 
     if slot:
         os.makedirs(cfg["home"], exist_ok=True)

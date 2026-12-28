@@ -4,6 +4,7 @@
 //! opens an in-game chat box on `T`, and provides a full Archipelago connection & tracker window in the Esc menu & F2.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -147,6 +148,8 @@ pub enum ConnState {
 #[serde(default)]
 struct LocalSlotState {
     locally_checked: Vec<i64>,
+    /// not "goal_reached": up to v0.2.3 that was also set in Decalburg's plaza
+    #[serde(rename = "goal_done")]
     goal_reached: bool,
 }
 
@@ -330,6 +333,17 @@ fn state_dir() -> PathBuf {
     dir
 }
 
+/// adds a line to archipelago.log, which stays between starts (zakuro.log only has the last two)
+fn note(line: &str) {
+    let path = state_dir().join("archipelago.log");
+    if std::fs::metadata(&path).is_ok_and(|file| file.len() > 2_000_000) {
+        let _ = std::fs::rename(&path, path.with_extension("old.log"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} {line}", crate::qol::remaster::stamp(std::time::SystemTime::now()));
+    }
+}
+
 fn load_prefs() -> SavedConnPrefs {
     std::fs::read_to_string(state_dir().join("connection.json"))
         .ok()
@@ -383,6 +397,7 @@ fn loc_name_by_id(id: i64) -> &'static str {
 
 impl ApManager {
     pub fn push_feed(&mut self, line: FeedLine) {
+        note(&line.spans.iter().map(|span| span.text.as_str()).collect::<String>());
         if self.log_lines.len() >= 150 {
             self.log_lines.pop_front();
         }
@@ -547,6 +562,7 @@ impl ApManager {
                         }
                     }
                     self.force_resync = true;
+                    note(&format!("v{}, seed {}, options {:?}", std::env::var("SPMSS_AP_VERSION").unwrap_or_default(), self.seed_key, self.slot_data));
                     let (done, total) = self.summary_counts();
                     self.status_msg = self.connected_status();
                     self.push_feed(FeedLine::plain(
@@ -684,6 +700,7 @@ impl ApManager {
         let connected = self.conn_state == ConnState::Connected;
         if !new_checks.is_empty() {
             for &lid in &new_checks {
+                note(&format!("check in {}: {}", read_cstr(&save, OFF_MAP, 16), loc_name_by_id(lid)));
                 self.missing_locations.remove(&lid);
                 self.checked_locations.insert(lid);
                 if !self.local.locally_checked.contains(&lid) {
@@ -718,6 +735,12 @@ impl ApManager {
         if !self.local.goal_reached && self.is_goal_complete(&save) {
             self.local.goal_reached = true;
             self.save_local_slot_state();
+            note(&format!(
+                "goal {:?} reached in {}, ending seen: {}",
+                self.slot_data.get("goal"),
+                read_cstr(&save, OFF_MAP, 16),
+                get_flag(&save, i32::from(FLAG_PARADE_SEEN))
+            ));
             self.push_feed(FeedLine::plain("GOAL COMPLETED!", Color32::from_rgb(114, 190, 156)));
         }
         if self.local.goal_reached && !self.goal_sent && connected {
@@ -844,9 +867,9 @@ impl ApManager {
     fn is_goal_complete(&self, save: &[u8]) -> bool {
         let goal = self.slot_data.get("goal").copied().unwrap_or(0);
         let mp = read_cstr(save, OFF_MAP, 16).to_ascii_lowercase();
+        // mac_1_50 is the scene before the credits; mac_1_f is only Decalburg's plaza
         let bowser_beaten = get_flag(save, i32::from(FLAG_PARADE_SEEN))
-            || mp.starts_with("mac_1_50")
-            || mp.starts_with("mac_1_f")
+            || mp == "mac_1_50"
             || (mp == "w6_bos_04" && save.get(OFF_GS_BYTES + 186).copied() == Some(6));
 
         match goal {
@@ -2220,6 +2243,21 @@ mod tests {
         assert!(check("w3_tre_01", "REAL_BOOM_BOX", -1).is_some_and(|check| check.ends_with("Boombox")));
         assert!(check("iwa_2_08", "LUIGI_P", -1).is_some_and(|check| check.contains("Peel Luigi")));
         assert_eq!(check("w2_sab_05", "KURIBOO", -1), None);
+    }
+
+    #[test]
+    fn decalburgs_plaza_is_not_the_ending() {
+        let ap = ApManager::default();
+        let done = |room: &str| {
+            let mut save = vec![0u8; SAVE_SIZE];
+            save[OFF_MAP..OFF_MAP + room.len()].copy_from_slice(room.as_bytes());
+            ap.is_goal_complete(&save)
+        };
+        assert!(!done("mac_1_F") && !done("mac_1_f0") && !done("mac_1_00") && !done("w6_bos_04"));
+        assert!(done("mac_1_50"));
+        // a goal the old check got wrong isn't sent again
+        let old: LocalSlotState = serde_json::from_str(r#"{"locally_checked":[5],"goal_reached":true}"#).unwrap();
+        assert!(!old.goal_reached && old.locally_checked == [5]);
     }
 
     #[test]

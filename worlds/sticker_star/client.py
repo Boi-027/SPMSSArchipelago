@@ -111,7 +111,7 @@ class StickerStarContext(CommonContext):
                 with open(self.local_state_path, "r", encoding="utf-8") as f:
                     st = json.load(f)
                 self.locally_checked_ids = set(st.get("locally_checked_ids", []))
-                self.goal_reached = bool(st.get("goal_reached", False))
+                self.goal_reached = bool(st.get("goal_done", False))
             except Exception as exc:
                 logger.warning(f"Could not read local client state: {exc}")
 
@@ -120,7 +120,7 @@ class StickerStarContext(CommonContext):
             return
         try:
             with open(self.local_state_path, "w", encoding="utf-8") as f:
-                json.dump({"locally_checked_ids": sorted(self.locally_checked_ids), "goal_reached": self.goal_reached}, f)
+                json.dump({"locally_checked_ids": sorted(self.locally_checked_ids), "goal_done": self.goal_reached}, f)
         except Exception as exc:
             logger.warning(f"Could not save local client state: {exc}")
 
@@ -278,8 +278,7 @@ class StickerStarContext(CommonContext):
 
         bowser_beaten = (
             self.bridge.get_flag(save, GOAL_FLAGS["parade_seen"])
-            or mp.startswith("mac_1_50")
-            or mp.startswith("mac_1_f")
+            or mp == "mac_1_50"  # the scene before the credits; mac_1_f is only Decalburg's plaza
             or (mp == "w6_bos_04" and self.bridge.get_gs_byte(save, 186) == 6)
         )
 

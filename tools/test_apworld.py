@@ -477,6 +477,16 @@ def test_client_bosses():
     print("  PASS [Client bosses                         ]: Boss checks and the All Bosses goal need the bosses beaten!")
 
 
+def test_client_goal_rooms():
+    """Decalburg's plaza isn't the ending."""
+    for room, done in ((b"mac_1_F", False), (b"mac_1_f0", False), (b"mac_1_50", True)):
+        buf = new_save()
+        ctx = make_client(buf, goal=0)
+        buf[0x58:0x68] = room.ljust(16, b"\0")
+        assert ctx._check_goal_completed(bytes(buf)) == done, room
+    print("  PASS [Client goal rooms                     ]: Decalburg's plaza isn't taken for the ending!")
+
+
 def test_client_vanilla_rewards():
     """Vanilla pickups send their check without keeping their reward."""
     b_scis = next(t for t in THINGS if t["english"] == "Scissors")
@@ -603,6 +613,7 @@ if __name__ == "__main__":
     test_client_items()
     test_items_complete_no_checks()
     test_client_bosses()
+    test_client_goal_rooms()
     test_client_vanilla_rewards()
     test_client_offline()
     test_world_map()

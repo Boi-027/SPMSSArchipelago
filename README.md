@@ -192,7 +192,7 @@ To compile `zakuro.exe` with the built-in Archipelago client from scratch:
 
 ## Notes
 
-- **Early alpha.** All 1,671 flag/bitmask addresses are generated directly from the European (`CTR-P-AG5P`) `kdm_dispos_data.bin`, `kdm_item_data.bin`, `kdm_worldmap_data.bin`, and `SaveData` (`0x26B0`) layout, and verified against Archipelago fill rules across all goal and unlock modes. If you find a check or logic edge case during a run, please [open an issue](https://github.com/Boi-027/SPMSSArchipelago/issues).
+- **Early alpha.** All 1,671 flag/bitmask addresses are generated directly from the European (`CTR-P-AG5P`) `kdm_dispos_data.bin`, `kdm_item_data.bin`, `kdm_worldmap_data.bin`, and `SaveData` (`0x26B0`) layout, and verified against Archipelago fill rules across all goal and unlock modes. If you find a check or logic edge case during a run, please attach `%APPDATA%\zakuro\archipelago\archipelago.log` (connections, checks, goal and chat; read it before sharing) and [open an issue](https://github.com/Boi-027/SPMSSArchipelago/issues).
 - Only the **European** version (`CTR-P-AG5P` / `00040000000A5F00`) is supported, matching the Sticker Star Remaster memory map.
 
 ## Credits
